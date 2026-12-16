@@ -135,7 +135,7 @@ def _to_int(v, default=0):
 
 class EntityState:
     __slots__ = ("id", "card_id", "tags", "was_on_board", "hand_play", "was_burned",
-                 "show_prev_zone", "show_header_player", "play_entry_controller")
+                 "was_discarded", "show_prev_zone", "show_header_player", "play_entry_controller")
 
     def __init__(self, eid, card_id=""):
         self.id = eid
@@ -145,6 +145,7 @@ class EntityState:
         self.play_entry_controller = 0
         self.hand_play = None  # (playing seat, turn) for this board incarnation
         self.was_burned = False
+        self.was_discarded = False
         self.show_prev_zone = ""
         self.show_header_player = 0
 
@@ -182,16 +183,19 @@ class _ActionBlock:
 
 
 class PowerLogTracker:
-    def __init__(self, deck_name="防战", own_deck_cards=None, deck_code=""):
+    def __init__(self, deck_name="防战", own_deck_cards=None, deck_code="", pad_unknown_deck=False):
         self.deck_name = deck_name
         self.own_deck_list = list(own_deck_cards or [])
         self.deck_code = deck_code or ""
+        self.pad_unknown_deck = bool(pad_unknown_deck)
         self.reset()
 
-    def set_deck(self, deck_name, own_deck_cards, deck_code=""):
+    def set_deck(self, deck_name, own_deck_cards, deck_code="", pad_unknown_deck=None):
         self.deck_name = deck_name
         self.own_deck_list = list(own_deck_cards or [])
         self.deck_code = deck_code or ""
+        if pad_unknown_deck is not None:
+            self.pad_unknown_deck = bool(pad_unknown_deck)
 
     def reset(self):
         self.match_generation = getattr(self, "match_generation", 0) + 1
@@ -253,6 +257,9 @@ class PowerLogTracker:
         self._cthun_attack = None
         self.spell_schools: dict[int, set[int]] = {1: set(), 2: set()}
         self._spell_casts = {}
+        self._recorded_spell_eids: set[int] = set()
+        self.cast_spells: dict[int, list[str]] = {1: [], 2: []}
+        self.discarded_cards: dict[int, list[str]] = {1: [], 2: []}
         self.dr_summons: dict[int, set[int]] = {1: set(), 2: set()}
         self._pending_history = []
         self.mulligan_emitted = False
@@ -381,6 +388,23 @@ class PowerLogTracker:
         else:
             self._record_event(*event)
         entity.was_burned = True
+
+    def _record_discard(self, entity, previous_zone, zone, header_player=0):
+        if previous_zone != "HAND" or zone != "GRAVEYARD" or entity.was_discarded:
+            return
+        if entity.was_on_board or entity.itag("JUST_PLAYED") == 1 or entity.tag("CARDTYPE") == "ENCHANTMENT":
+            return
+        action = self._active_action_block
+        if action is not None and action.kind == 1 and action.source.id == entity.id:
+            return
+        card = normalize_card_id(entity.card_id)
+        if not card or card in ("UNKNOWN", "INVALID"):
+            return
+        pid = entity.itag("CONTROLLER") or header_player
+        if pid in self.discarded_cards:
+            self.discarded_cards[pid].append(card)
+            entity.was_discarded = True
+            self.dirty = True
 
     def _event_turn_advance(self, turn):
         if turn <= self.event_turn:
@@ -605,6 +629,11 @@ class PowerLogTracker:
                  (action.moved_to_deck and spell.itag("TRADEABLE") == 1))):
             return
         pid = pid or spell.itag("CONTROLLER")
+        if spell.card_id and eid not in self._recorded_spell_eids:
+            self._recorded_spell_eids.add(eid)
+            if pid in self.cast_spells:
+                self.cast_spells[pid].append(normalize_card_id(spell.card_id))
+                self.dirty = True
         school = spell.tag("SPELL_SCHOOL")
         school_id = SPELL_SCHOOLS.get(school, _to_int(school))
         if pid in self.spell_schools and 1 <= school_id <= 7 and school_id not in self.spell_schools[pid]:
@@ -918,6 +947,8 @@ class PowerLogTracker:
                 "CANT_PLAY", "LITERALLY_UNPLAYABLE", "UNPLAYABLE_VISUALS", "CANT_ATTACK",
                 "PREPARE", "PREPARING", "PREPARED", "TRADEABLE", "DECK_ACTION_COST",
                 "IS_USING_PREPARE_OPTION", "IS_USING_TRADE_OPTION", "PREPARE_REVEALED",
+                "FORGE", "FORGED", "MINIATURIZE", "MODULAR", "POWERED_UP", "CHOOSE_ONE",
+                "TITAN", "2785", "3011", "3318", "849", "2772", "443", "1720", "4354",
             ):
                 e.tags.pop(stale_tag, None)
             if cid:
@@ -960,10 +991,16 @@ class PowerLogTracker:
                 prev_val = e.tags.get(tag)
                 ref_fields = dict(RE_BLOCK_REF_FIELD.findall(raw_ent))
                 ref_player = _to_int(ref_fields.get("player"))
-                self._record_burn(e, prev_val or ref_fields.get("zone", ""), val, ref_player)
+                if tag == "ZONE":
+                    prev_zone = prev_val or ref_fields.get("zone", "")
+                    self._record_burn(e, prev_zone, val, ref_player)
+                    self._record_discard(e, prev_zone, val, ref_player)
                 e.tags[tag] = val
                 if tag == "ZONE" and val == "DECK":
                     e.was_burned = False
+                elif tag == "ZONE" and val == "HAND":
+                    e.was_discarded = False
+                    self._recorded_spell_eids.discard(e.id)
                 self._event_source_tag_change(e, tag, val)
                 self._observe_progress_entity(e, tag, ref_fields.get("cardId", ""), ref_player, ref_fields.get("zone", ""))
                 if tag in ("CURRENT_PLAYER", "STEP", "TURN") and val != prev_val:
@@ -989,11 +1026,15 @@ class PowerLogTracker:
                         self.own_gained_armor_this_turn = True
                     elif tag == "POWERED_UP" and e.card_id == "BE_559" and e.itag("CONTROLLER") == self.local_player_id and _to_int(val) == 1:
                         self.own_gained_armor_this_turn = True
-                if tag in ("ZONE", "CONTROLLER", "DAMAGE", "ARMOR", "RESOURCES_USED", "RESOURCES", "TEMP_RESOURCES", "CURRENT_PLAYER", "STEP", "EXHAUSTED", "NUM_ATTACKS_THIS_TURN", "ATK", "HEALTH", "COST", "QUEST_PROGRESS", "LOCATION_ACTION_COOLDOWN", "DURABILITY", "DIVINE_SHIELD", "TAUNT", "FROZEN", "DORMANT", "TAG_SCRIPT_DATA_NUM_1", "451", "TAG_SCRIPT_DATA_ENT_1", "LITERALLY_UNPLAYABLE",
+                if (tag in ("ZONE", "CONTROLLER", "DAMAGE", "ARMOR", "RESOURCES_USED", "RESOURCES", "TEMP_RESOURCES", "CURRENT_PLAYER", "STEP", "EXHAUSTED", "NUM_ATTACKS_THIS_TURN", "ATK", "HEALTH", "COST", "QUEST_PROGRESS", "LOCATION_ACTION_COOLDOWN", "DURABILITY", "DIVINE_SHIELD", "TAUNT", "FROZEN", "DORMANT", "TAG_SCRIPT_DATA_NUM_1", "451", "TAG_SCRIPT_DATA_ENT_1", "LITERALLY_UNPLAYABLE",
                            "CANT_PLAY", "UNPLAYABLE_VISUALS", "CANT_ATTACK", "PREPARE", "PREPARING",
                            "PREPARED", "TRADEABLE", "DECK_ACTION_COST", "ATTACHED", "NUM_TURNS_IN_PLAY",
                            "ATTACKABLE_BY_RUSH", "JUST_PLAYED", "POWERED_UP",
-                           "NUM_SPELLS_PLAYED_THIS_GAME", "1780"):
+                           "FORGE", "FORGED", "MINIATURIZE", "MODULAR", "TITAN", "QUESTLINE", "CHOOSE_ONE",
+                           "2785", "3011", "3318", "849", "2772", "1725", "443", "1720", "4354",
+                           "NUM_SPELLS_PLAYED_THIS_GAME", "1780")
+                        or tag.startswith("TITAN_ABILITY_USED_")
+                        or tag.startswith("ACTIVATABLE_MINION_ABILITY_USED_")):
                     self.dirty = True
             self.current_entity = None
             self._infer_local_player()
@@ -1005,11 +1046,17 @@ class PowerLogTracker:
         m = RE_TAG_LINE.match(body)
         if m and self.current_entity is not None:
             tname, tval = m.group(1), m.group(2)
-            self._record_burn(self.current_entity, self.current_entity.show_prev_zone, tval,
-                              self.current_entity.show_header_player)
+            if tname == "ZONE":
+                self._record_burn(self.current_entity, self.current_entity.show_prev_zone, tval,
+                                  self.current_entity.show_header_player)
+                self._record_discard(self.current_entity, self.current_entity.show_prev_zone, tval,
+                                     self.current_entity.show_header_player)
             self.current_entity.tags[tname] = tval
             if tname == "ZONE" and tval == "DECK":
                 self.current_entity.was_burned = False
+            elif tname == "ZONE" and tval == "HAND":
+                self.current_entity.was_discarded = False
+                self._recorded_spell_eids.discard(self.current_entity.id)
             if tname == "ZONE":
                 self.current_entity.show_prev_zone = tval
             self._event_source_tag_change(self.current_entity, tname, tval)
@@ -1456,6 +1503,16 @@ class PowerLogTracker:
             return False
         ent = self.entities.get(source_id)
         target_id = step.get("targetEntityId", 0)
+        if kind == "FORGE_CARD":
+            if (ent is None or ent.tag("ZONE") != "HAND" or target_id
+                    or ent.itag("LITERALLY_UNPLAYABLE") != 0 or ent.itag("CANT_PLAY") != 0
+                    or all(legal_targets)):
+                return False
+            if not (ent.itag("FORGE") == 1 or ent.itag("2785") == 1) or ent.itag("FORGED") == 1 or ent.itag("3011") == 1:
+                return False
+            pid = ent.itag("CONTROLLER") or self.local_player_id or 1
+            mana = self._available_mana(pid)
+            return mana is None or mana >= ent.itag("DECK_ACTION_COST", 2)
         if kind in ("PREPARE_CARD", "TRADE_CARD"):
             if (ent is None or ent.tag("ZONE") != "HAND" or target_id
                     or ent.itag("LITERALLY_UNPLAYABLE") != 0 or ent.itag("CANT_PLAY") != 0
@@ -1476,7 +1533,8 @@ class PowerLogTracker:
                 state = self._hand_action_state(ent)
                 if state["cantPlay"]:
                     return False
-                if len(entries) >= 2 and len(legal_targets) == 1 and (state["prepare"] or state["tradeable"]):
+                is_forge = (ent.itag("FORGE") == 1 or ent.itag("2785") == 1) and ent.itag("FORGED") != 1 and ent.itag("3011") != 1
+                if len(entries) >= 2 and len(legal_targets) == 1 and (state["prepare"] or state["tradeable"] or is_forge):
                     errors = {error for error, _ in entries if error != "NONE"}
                     if self._play_blocked_by_other_option(ent, errors, legal_targets[0]):
                         return False
@@ -1492,6 +1550,25 @@ class PowerLogTracker:
             return sub_error == "NONE" and (target_id in sub_targets if target_id else not sub_targets)
         if kind in ("HERO_ATTACK", "MINION_ATTACK") and ent is not None and self._cant_attack(ent):
             return False
+        if kind == "ACTIVATE_TITAN":
+            ability = step.get("ability") or step.get("subOptionCardId") or ""
+            sub_idx = step.get("subOptionIndex")
+            if sub_options:
+                if sub_idx is not None and sub_idx in sub_options:
+                    _, sub_error, sub_targets = sub_options[sub_idx]
+                    return sub_error == "NONE" and (target_id in sub_targets if target_id else not sub_targets)
+                by_card = {cid: (error, targets) for cid, error, targets in sub_options.values() if cid}
+                if ability and ability in by_card:
+                    sub_error, sub_targets = by_card[ability]
+                    return sub_error == "NONE" and (target_id in sub_targets if target_id else not sub_targets)
+                return False
+            used = self._titan_used_abilities(ent)
+            if ability and ability in used:
+                return False
+            return len(used) < 3 and (
+                any(target_id in targets for targets in legal_targets)
+                if target_id else any(not targets for targets in legal_targets)
+            )
         if kind == "ACTIVATE_OLD_GOD":
             ability = step.get("ability") or ""
             if not ability:
@@ -1547,6 +1624,7 @@ class PowerLogTracker:
         req = {
             "type": "mulligan",
             "deckName": self.deck_name,
+            "matchId": self.match_generation,
             "opponentClass": self._hero_class_of(opp_pid),
             "hasCoin": has_coin,
             "offered": offered,
@@ -1650,6 +1728,31 @@ class PowerLogTracker:
                 used.add(cid)
         return sorted(used)
 
+    def _titan_used_abilities(self, entity):
+        """Return sorted list of used Titan ability CardIds or slot markers."""
+        if entity is None or (entity.itag("TITAN") != 1 and entity.itag("2772") != 1):
+            return []
+        used = set()
+        children = []
+        for child in self.entities.values():
+            if not child.card_id:
+                continue
+            if child.itag("PARENT_CARD") == entity.id or child.itag("CREATOR") == entity.id:
+                if child.card_id.startswith(entity.card_id + "t") and child.tag("CARDTYPE") in ("", "SPELL"):
+                    children.append((child.id, child.card_id))
+                if child.itag("LITERALLY_UNPLAYABLE") == 1 or child.tag("ZONE") == "REMOVEDFROMGAME":
+                    used.add(child.card_id)
+        ordered_children = list(dict.fromkeys(cid for _, cid in sorted(children)))
+        for idx, enum_id in ((1, "3140"), (2, "3141"), (3, "3142")):
+            if (entity.itag(f"TITAN_ABILITY_USED_{idx}") == 1
+                    or entity.itag(enum_id) == 1
+                    or entity.itag(f"ACTIVATABLE_MINION_ABILITY_USED_{idx}") == 1):
+                if idx - 1 < len(ordered_children):
+                    used.add(ordered_children[idx - 1])
+                else:
+                    used.add(f"{entity.card_id}t{idx}" if entity.card_id else f"SLOT_{idx}")
+        return sorted(used)
+
     def _build_board_dtos(self, pid):
         items = []
         opponent = 3 - self.local_player_id if self.local_player_id is not None else None
@@ -1660,8 +1763,14 @@ class PowerLogTracker:
             ct = e.tag("CARDTYPE")
             if ct not in ("MINION", "LOCATION"):
                 continue
+            is_titan = (
+                ct == "MINION"
+                and (e.itag("TITAN") == 1 or e.itag("2772") == 1)
+            )
+            titan_used_abilities = self._titan_used_abilities(e) if is_titan else []
             is_old_god = (
                 ct == "MINION"
+                and not is_titan
                 and (e.itag("OLD_GOD") == 1 or e.itag("ACTIVATABLE_MINION") == 1 or e.card_id in OLD_GOD_CARD_IDS)
             )
             used_abilities = self._old_god_used_abilities(e) if is_old_god else []
@@ -1723,6 +1832,8 @@ class PowerLogTracker:
                 "lifesteal": e.itag("LIFESTEAL") == 1,
                 "poisonous": e.itag("POISONOUS") == 1,
                 "isLocation": ct == "LOCATION",
+                "isTitan": is_titan,
+                "titanAbilitiesUsed": titan_used_abilities,
                 "cooldown": e.itag("LOCATION_ACTION_COOLDOWN"),
                 "modularPart1": e.itag("MODULAR_ENTITY_PART_1"),
                 "modularPart2": e.itag("MODULAR_ENTITY_PART_2"),
@@ -1756,6 +1867,164 @@ class PowerLogTracker:
             "DrSummons": len(self.dr_summons[pid]),
             "DeadMinions": sorted(dead_minions),
         }
+
+    def _format_legal_targets(self, target_ids, own_pid, opp_pid):
+        own_pe = self.entities.get(self.players.get(own_pid))
+        opp_pe = self.entities.get(self.players.get(opp_pid))
+        own_hero_eid = own_pe.itag("HERO_ENTITY") if own_pe else 0
+        opp_hero_eid = opp_pe.itag("HERO_ENTITY") if opp_pe else 0
+        formatted = []
+        for tid in sorted(target_ids):
+            t_ent = self.entities.get(tid)
+            if t_ent is None:
+                continue
+            ctrl = t_ent.itag("CONTROLLER")
+            side = "own" if ctrl == own_pid else ("enemy" if ctrl == opp_pid else "unknown")
+            ct = t_ent.tag("CARDTYPE")
+            zone = "HERO" if (ct == "HERO" or tid in (own_hero_eid, opp_hero_eid)) else (t_ent.tag("ZONE") or "PLAY")
+            formatted.append({
+                "entityId": tid,
+                "cardId": t_ent.card_id,
+                "side": side,
+                "zone": zone,
+            })
+        return formatted
+
+    def _build_legal_actions(self, own_pid, opp_pid):
+        if self.options_id is None:
+            return []
+        actions = []
+
+        def add_action(act_type, source_eid, source_cid, targets, sub_idx=None, sub_cid=None):
+            item = {
+                "actionId": f"A{len(actions)}",
+                "type": act_type,
+                "sourceEntityId": source_eid,
+                "sourceCardId": source_cid,
+                "targets": self._format_legal_targets(targets, own_pid, opp_pid),
+            }
+            if sub_idx is not None:
+                item["subOptionIndex"] = sub_idx
+                item["subOptionCardId"] = sub_cid or ""
+            actions.append(item)
+
+        mana = self._available_mana(own_pid)
+        has_deck = any(
+            e.tag("ZONE") == "DECK" and e.itag("CONTROLLER") == own_pid
+            for e in self.entities.values()
+        )
+
+        for (kind, source_id), entries in self.option_entries.items():
+            if kind == "END_TURN":
+                if any(err in ("NONE", "INVALID") for err, _ in entries):
+                    add_action("END_TURN", 0, "", ())
+                continue
+            if kind != "POWER":
+                continue
+            ent = self.entities.get(source_id)
+            if ent is None:
+                continue
+            ctrl = ent.itag("CONTROLLER")
+            if ctrl not in (0, own_pid):
+                continue
+            none_entries = [(idx, targets) for idx, (err, targets) in enumerate(entries) if err == "NONE"]
+            if not none_entries:
+                continue
+
+            zone = ent.tag("ZONE")
+            ct = ent.tag("CARDTYPE")
+            sub_map = self.sub_options.get(source_id)
+
+            if zone == "PLAY":
+                if ct == "HERO":
+                    add_action("HERO_ATTACK", source_id, ent.card_id, none_entries[0][1])
+                elif ct == "HERO_POWER":
+                    if sub_map:
+                        for sub_idx, (sub_cid, sub_err, sub_targets) in sorted(sub_map.items()):
+                            if sub_err == "NONE":
+                                add_action("HERO_POWER", source_id, ent.card_id, sub_targets, sub_idx, sub_cid)
+                    else:
+                        add_action("HERO_POWER", source_id, ent.card_id, none_entries[0][1])
+                elif ct == "LOCATION":
+                    add_action("ACTIVATE_LOCATION", source_id, ent.card_id, none_entries[0][1])
+                elif ct == "MINION":
+                    is_titan = ent.itag("TITAN") == 1 or ent.itag("2772") == 1
+                    is_old_god = (
+                        not is_titan
+                        and (ent.itag("OLD_GOD") == 1 or ent.itag("ACTIVATABLE_MINION") == 1 or ent.card_id in OLD_GOD_CARD_IDS)
+                    )
+                    if sub_map:
+                        act_type = "ACTIVATE_TITAN" if is_titan else ("ACTIVATE_OLD_GOD" if is_old_god else "MINION_ATTACK")
+                        for sub_idx, (sub_cid, sub_err, sub_targets) in sorted(sub_map.items()):
+                            if sub_err == "NONE":
+                                add_action(act_type, source_id, ent.card_id, sub_targets, sub_idx, sub_cid)
+                    else:
+                        act_type = "ACTIVATE_OLD_GOD" if is_old_god else "MINION_ATTACK"
+                        add_action(act_type, source_id, ent.card_id, none_entries[0][1])
+                continue
+
+            state = self._hand_action_state(ent)
+            is_forge = (ent.itag("FORGE") == 1 or ent.itag("2785") == 1) and ent.itag("FORGED") != 1 and ent.itag("3011") != 1
+            is_prepare = state["prepare"]
+            is_trade = ent.itag("TRADEABLE") == 1 or ent.itag("1720") == 1
+            if is_forge:
+                special_type, special_cost = "FORGE_CARD", ent.itag("DECK_ACTION_COST", 2)
+            elif is_prepare:
+                special_type, special_cost = "PREPARE_CARD", ent.itag("DECK_ACTION_COST", 1)
+            elif is_trade:
+                special_type, special_cost = "TRADE_CARD", ent.itag("DECK_ACTION_COST", 1)
+            else:
+                special_type, special_cost = None, 0
+
+            def only_special_legal(targets):
+                if special_type is None or targets:
+                    return False
+                other_errors = {err for err, _ in entries if err != "NONE"}
+                play_blocked = (
+                    state["cantPlay"]
+                    or self._play_blocked_by_other_option(ent, other_errors, targets)
+                    or (mana is not None and ent.tag("COST") != "" and ent.itag("COST") > mana)
+                )
+                special_blocked = (
+                    (mana is not None and mana < special_cost)
+                    or (special_type == "TRADE_CARD" and not has_deck)
+                    or (special_type == "PREPARE_CARD" and ent.itag("COST", 1) < 1)
+                )
+                return play_blocked and not special_blocked
+
+            if sub_map:
+                if len(none_entries) == 1 and only_special_legal(none_entries[0][1]):
+                    add_action(special_type, source_id, ent.card_id, ())
+                    continue
+                emitted_sub = False
+                for sub_idx, (sub_cid, sub_err, sub_targets) in sorted(sub_map.items()):
+                    if sub_err == "NONE":
+                        add_action("CHOOSE_ONE", source_id, ent.card_id, sub_targets, sub_idx, sub_cid)
+                        emitted_sub = True
+                if special_type is not None and len(none_entries) >= 2:
+                    add_action(special_type, source_id, ent.card_id, ())
+                elif not emitted_sub:
+                    add_action("PLAY_CARD", source_id, ent.card_id, none_entries[0][1])
+                continue
+
+            if special_type is None:
+                for _, targets in none_entries:
+                    add_action("PLAY_CARD", source_id, ent.card_id, targets)
+                continue
+
+            if len(none_entries) >= 2:
+                with_targets = [t for _, t in none_entries if t]
+                play_targets = with_targets[0] if with_targets else none_entries[0][1]
+                add_action("PLAY_CARD", source_id, ent.card_id, play_targets)
+                add_action(special_type, source_id, ent.card_id, ())
+            else:
+                _, targets = none_entries[0]
+                if only_special_legal(targets):
+                    add_action(special_type, source_id, ent.card_id, ())
+                else:
+                    add_action("PLAY_CARD", source_id, ent.card_id, targets)
+
+        return actions
 
     def build_advise_request(self):
         own_pid = self.local_player_id or 1
@@ -1817,7 +2086,11 @@ class PowerLogTracker:
                         "modularPart2": e.itag("MODULAR_ENTITY_PART_2"),
                         "scriptData1": e.itag("TAG_SCRIPT_DATA_NUM_1"),
                         "scriptData2": e.itag("TAG_SCRIPT_DATA_NUM_2"),
-                        "poweredUp": e.card_id == "BE_EVENT_104" and e.itag("POWERED_UP") == 1,
+                        "poweredUp": e.itag("POWERED_UP") == 1,
+                        "forge": e.itag("FORGE") == 1 or e.itag("2785") == 1,
+                        "forged": e.itag("FORGED") == 1 or e.itag("3011") == 1,
+                        "miniaturize": e.itag("MINIATURIZE") == 1 or e.itag("3318") == 1,
+                        "magnetic": e.itag("MODULAR") == 1 or e.itag("849") == 1,
                         "darkGiftCardId": self._dark_gift_card_id(e),
                         "storedSpellCardId": self._stored_spell_card_id(e),
                         **self._hand_action_state(e),
@@ -1839,6 +2112,7 @@ class PowerLogTracker:
                         "entityId": e.id, "cardId": e.card_id,
                         "questProgress": e.itag("QUEST_PROGRESS"),
                         "questTotal": e.itag("QUEST_PROGRESS_TOTAL"),
+                        "isQuestline": e.itag("QUESTLINE") == 1 or e.itag("1725") == 1,
                     })
                 if zone != "DECK" and e.card_id and creator == 0 and ct not in ("HERO", "HERO_POWER", "ENCHANTMENT"):
                     own_seen_from_deck[e.card_id] += 1
@@ -1850,11 +2124,13 @@ class PowerLogTracker:
                 elif zone == "GRAVEYARD" and ct == "MINION" and e.was_on_board and e.card_id:
                     enemy_dead_minions.append(e.card_id)
                 elif zone == "SECRET":
-                    if e.card_id and (e.itag("QUEST") == 1 or e.itag("QUEST_PROGRESS_TOTAL") > 0):
+                    if e.card_id and (e.itag("QUEST") == 1 or e.itag("QUEST_PROGRESS_TOTAL") > 0
+                                      or e.itag("QUESTLINE") == 1 or e.itag("1725") == 1):
                         enemy_quests.append({
                             "entityId": e.id, "cardId": e.card_id,
                             "questProgress": e.itag("QUEST_PROGRESS"),
                             "questTotal": e.itag("QUEST_PROGRESS_TOTAL"),
+                            "isQuestline": e.itag("QUESTLINE") == 1 or e.itag("1725") == 1,
                         })
                     else:
                         enemy_secret_count += 1
@@ -1872,11 +2148,11 @@ class PowerLogTracker:
             for cid in own_deck_generated:
                 rem[cid] += 1
             own_deck_remaining = [cid for cid, cnt in sorted(rem.items()) for _ in range(cnt)]
-            if own_deck_count > len(own_deck_remaining):
+            if self.pad_unknown_deck and own_deck_count > len(own_deck_remaining):
                 own_deck_remaining.extend(["CS2_182"] * (own_deck_count - len(own_deck_remaining)))
         elif own_deck_count > 0:
             own_deck_remaining = sorted(own_deck_known)
-            if own_deck_count > len(own_deck_remaining):
+            if self.pad_unknown_deck and own_deck_count > len(own_deck_remaining):
                 own_deck_remaining.extend(["CS2_182"] * (own_deck_count - len(own_deck_remaining)))
         else:
             own_deck_remaining = []
@@ -1922,7 +2198,11 @@ class PowerLogTracker:
             "enemyQuests": enemy_quests,
             "enemySecretCount": enemy_secret_count,
             "ownDeckRemaining": own_deck_remaining,
+            "ownDeckCount": own_deck_count,
             "ownActiveEnchantments": own_active_enchantments,
+            "ownDiscardedCards": list(self.discarded_cards.get(own_pid, ())),
+            "ownCastSpells": list(self.cast_spells.get(own_pid, ())),
+            "legalActions": self._build_legal_actions(own_pid, opp_pid),
             "enemyHandCount": enemy_hand_count,
             "enemyDeckCount": enemy_deck_count,
             "oppPlayed": sorted(opp_played),
@@ -1976,19 +2256,26 @@ class PowerLogTracker:
             tuple(req["opponentLastTurnOtherPlayedCards"]),
              tuple((e["cardId"], e.get("scriptData1", 0), e.get("scriptData2", 0))
                    for e in req["ownActiveEnchantments"]),
-            tuple((c["cardId"], c["cost"], c.get("scriptData1", 0), c.get("poweredUp", False), c.get("darkGiftCardId", ""),
+            tuple((c["cardId"], c["cost"], c.get("scriptData1", 0), c.get("poweredUp", False),
+                   c.get("forge", False), c.get("forged", False),
+                   c.get("miniaturize", False), c.get("magnetic", False),
+                   c.get("darkGiftCardId", ""),
                    c.get("storedSpellCardId", ""), c["cantPlay"], c["lockEnchantment"], c["prepare"],
                    c["preparing"], c["prepared"], c["tradeable"],
                    c["modularPart1"], c["modularPart2"]) for c in req["ownHand"]),
             tuple((m["cardId"], m["attack"], m["health"] - m["damage"], m["exhausted"],
                    min(2, m["numTurnsInPlay"]), m["attacksThisTurn"],
+                   m.get("isTitan", False), tuple(m.get("titanAbilitiesUsed", ())),
                    m.get("oldGodActivationsThisTurn", 0), tuple(m.get("usedAbilities", ())),
                    m["frozen"], m["cantAttack"], m["dormant"], m["cooldown"],
                    m["playedByOpponentLastTurn"], m["modularPart1"], m["modularPart2"],
                    tuple(m.get("enchantments", ()))) for m in req["ownBoard"]),
             tuple((m["cardId"], m["attack"], m["health"] - m["damage"], m["taunt"], m["divineShield"],
                    m["stealth"], m["dormant"], m["cantAttack"],
+                   m.get("isTitan", False), tuple(m.get("titanAbilitiesUsed", ())),
                    m["playedByOpponentLastTurn"], m["modularPart1"], m["modularPart2"],
                    tuple(m.get("enchantments", ()))) for m in req["enemyBoard"]),
-            tuple((s["cardId"], s["questProgress"]) for s in req["ownSecrets"]),
+            tuple((s["cardId"], s["questProgress"], s.get("isQuestline", False)) for s in req["ownSecrets"]),
+            tuple(req.get("ownDiscardedCards", ())),
+            tuple(req.get("ownCastSpells", ())),
         )

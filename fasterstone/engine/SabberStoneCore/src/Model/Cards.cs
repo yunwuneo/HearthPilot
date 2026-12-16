@@ -332,6 +332,19 @@ namespace SabberStoneCore.Model
 		private static readonly Dictionary<int, List<Card>> WildCostMinionCards;
 
 
+		internal static Func<string, Card> ExternalById { get; set; }
+		internal static Func<int, Card> ExternalByAssetId { get; set; }
+
+		internal static bool TryGetBuiltIn(string cardId, out Card card)
+		{
+			if (string.IsNullOrEmpty(cardId))
+			{
+				card = null;
+				return false;
+			}
+			return Data.Cards.TryGetValue(cardId, out card);
+		}
+
 		/// <summary>
 		/// Return a specific card from the given ID.
 		/// </summary>
@@ -339,7 +352,13 @@ namespace SabberStoneCore.Model
 		/// <returns></returns>
 		public static Card FromId(string cardId)
 		{
-			return Data.Cards[cardId];
+			if (Data.Cards.TryGetValue(cardId, out var card))
+			{
+				if (card.Implemented || ExternalById == null)
+					return card;
+				return ExternalById(cardId) ?? card;
+			}
+			return ExternalById?.Invoke(cardId) ?? Data.Cards[cardId];
 		}
 
 		/// <summary>
@@ -373,7 +392,13 @@ namespace SabberStoneCore.Model
 				foreach (var card in Data.Cards.Values) if (!index.ContainsKey(card.AssetId)) index.Add(card.AssetId, card);
 				_assetIndexCount = Data.Cards.Count; _assetIndex = index;
 			}
-			return index.TryGetValue(assetId, out var found) ? found : null;
+			if (index.TryGetValue(assetId, out var found))
+			{
+				if (found.Implemented || ExternalByAssetId == null)
+					return found;
+				return ExternalByAssetId(assetId) ?? found;
+			}
+			return ExternalByAssetId?.Invoke(assetId);
 		}
 		private static volatile Dictionary<int, Card> _assetIndex;
 		private static int _assetIndexCount;

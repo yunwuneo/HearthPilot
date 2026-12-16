@@ -106,8 +106,12 @@ internal static partial class TurnValueExperiment
         }
     }
 
+    internal sealed record AutoRankedPath(int RootIndex, BotAction[] Path, FairBotState PathRoot,
+        double Score, double WinProb, bool TouchedMetadataOnly, bool IsEvProbability = false);
+
     private sealed record AutoSearchResult(int Chosen, double[] Q, int[] Visits, double RootValue, double[] BestQ,
-        BotAction[] Path = null, FairBotState PathRoot = null, bool DeterministicWin = false);
+        BotAction[] Path = null, FairBotState PathRoot = null, bool DeterministicWin = false,
+        AutoRankedPath[] TopPaths = null);
 
     internal static double ScoreToProb(double score) => score >= 1e5 ? 1.0 : score <= -1e5 ? 0.0
         : 1.0 / (1.0 + Math.Exp(-score));
@@ -1009,6 +1013,8 @@ internal static partial class TurnValueExperiment
                 ? new List<(SearchLane Lane, double Score)>() : null;
             BotAction[] moves = null;
             int[] initialActive = null;
+            var capturedLanes = capturePath ? new List<SearchLane>() : null;
+            (SearchLane Lane, double Probability)[] evEvaluated = null;
             int totalK = dangerBoost ? Math.Min(search.LethalK, 32) : boost ? search.LethalK : search.RolloutK;
             if (root == null || !root.CanExpand) return Finish(-1);
 
@@ -1671,6 +1677,7 @@ internal static partial class TurnValueExperiment
                 }
 
                 var evaluated = finalists.Select(line => (Lane: line.Representative, Probability: ExpectedProbability(line))).ToArray();
+                if (capturePath) evEvaluated = evaluated;
                 var bestLaneByRoot = new Dictionary<int, SearchLane>();
                 var bestProbByRoot = new Dictionary<int, double>();
                 evAdjustedScores = new Dictionary<int, double>();
@@ -2116,6 +2123,8 @@ internal static partial class TurnValueExperiment
                 int i = lane.RootIndex;
                 if (lane.OriginalLane != null && !double.IsFinite(score)) return;
                 lane.RecordedScore = score;
+                if (capturedLanes != null && lane.OriginalLane == null && lane.Path.Count > 0)
+                    capturedLanes.Add(lane);
                 if (qStats.Record(i, lane.WorldIndex, score, countVisit: lane.OriginalLane == null,
                     originalScore: lane.OriginalLane?.RootIndex == i ? lane.OriginalLane.RecordedScore : null))
                     bestLanes[i] = lane;
@@ -2290,13 +2299,124 @@ internal static partial class TurnValueExperiment
                 }
                 if (chosenEv is double expected) resultBestQ[chosen] = ProbToLogit(expected);
                 var winner = capturePath && chosen >= 0 ? bestLanes[chosen] : null;
+                var topPaths = capturePath ? BuildTopPaths(chosen, winner, resultBestQ, deterministicWin) : null;
                 if (allRollouts != null)
                     observer(new GumbelSearchSnapshot(game.CloneExact(history: true), actor,
                         moves ?? Array.ConvertAll(legal, BotAction.From), rootLogits, initialActive ?? [], visits, qStats,
                         chosen, chosen < 0 ? null : bestLanes[chosen], allRollouts, root, secondRoot, totalK,
                         initialActive != null && boost));
                 return new AutoSearchResult(chosen, q, visits, rootValue, resultBestQ, winner?.Path.ToArray(),
-                    winner == null ? null : winner.WorldIndex == 0 ? root : secondRoot, deterministicWin);
+                    winner == null ? null : winner.WorldIndex == 0 ? root : secondRoot, deterministicWin, topPaths);
+            }
+
+            AutoRankedPath[] BuildTopPaths(int chosen, SearchLane winner, double[] resultBestQ, bool deterministicWin)
+            {
+                static string PathKey(IReadOnlyList<BotAction> path) => string.Join("|", path.Select(m => m.ToString()));
+
+                string winnerKey = winner?.Path is { Count: > 0 } ? PathKey(winner.Path) : null;
+                bool hasWinner = winner != null && winnerKey != null;
+                var byPath = new Dictionary<string, (SearchLane Lane, double Score, double Prob, bool IsEv)>(StringComparer.Ordinal);
+                void Consider(SearchLane lane, double score, double prob, bool isEv)
+                {
+                    if (lane?.Path == null || lane.Path.Count == 0 || !double.IsFinite(score) || !double.IsFinite(prob)) return;
+                    string key = PathKey(lane.Path);
+                    if (!byPath.TryGetValue(key, out var existing) || (isEv && !existing.IsEv) ||
+                        (isEv == existing.IsEv && score > existing.Score))
+                        byPath[key] = (lane, score, prob, isEv);
+                }
+
+                if (evEvaluated != null)
+                    foreach (var (lane, prob) in evEvaluated)
+                        Consider(lane, ProbToLogit(prob), prob, isEv: true);
+
+                double winScore = 0;
+                double winProb = 0;
+                bool winIsEv = false;
+                if (hasWinner)
+                {
+                    winIsEv = (byPath.TryGetValue(winnerKey, out var existingWin) && existingWin.IsEv) || chosenEv.HasValue;
+                    if (byPath.TryGetValue(winnerKey, out existingWin) && existingWin.IsEv)
+                    {
+                        winScore = deterministicWin ? 1_000_000 : existingWin.Score;
+                        winProb = deterministicWin ? 1.0 : existingWin.Prob;
+                    }
+                    else
+                    {
+                        winScore = deterministicWin ? 1_000_000
+                            : (chosen >= 0 && double.IsFinite(resultBestQ[chosen]) ? resultBestQ[chosen] : winner.RecordedScore);
+                        winProb = deterministicWin ? 1.0
+                            : (chosenEv is double expectedEv ? expectedEv
+                                : (deltaEot && Math.Abs(winScore) < 1e5 ? ScoreToProb(rootValue) : ScoreToProb(winScore)));
+                    }
+                    byPath[winnerKey] = (winner, winScore, winProb, winIsEv);
+                }
+
+                bool hasEv = winIsEv || (evEvaluated != null && evEvaluated.Length > 0);
+                double refDelta = hasWinner && double.IsFinite(winner.RecordedScore) && Math.Abs(winner.RecordedScore) < 1e5
+                    ? winner.RecordedScore
+                    : (!hasEv && hasWinner && double.IsFinite(winScore) && Math.Abs(winScore) < 1e5 ? winScore : 0.0);
+                double refLogit = hasEv
+                    ? (hasWinner && Math.Abs(winScore) < 1e5 ? winScore
+                        : evEvaluated != null && evEvaluated.Length > 0 ? ProbToLogit(evEvaluated.Max(e => e.Probability)) : (double)rootValue)
+                    : (double)rootValue;
+
+                (double Score, double Prob) NormalizeNonEv(double rawScore, bool fromEvAdjustedRoot)
+                {
+                    if (Math.Abs(rawScore) >= 1e5)
+                        return (rawScore, ScoreToProb(rawScore));
+                    if (fromEvAdjustedRoot)
+                    {
+                        double p = ScoreToProb(rawScore);
+                        if (hasWinner && winIsEv)
+                        {
+                            p = Math.Min(winProb, p);
+                            return (ProbToLogit(p), p);
+                        }
+                        return (rawScore, p);
+                    }
+                    if (deltaEot)
+                    {
+                        double calibratedLogit = refLogit + (rawScore - refDelta);
+                        if (hasWinner && (winIsEv || EffectiveGumbelScale == 0))
+                            calibratedLogit = Math.Min(hasEv ? refLogit : (double)rootValue, calibratedLogit);
+                        double calibratedProb = ScoreToProb(calibratedLogit);
+                        return (hasEv ? calibratedLogit : rawScore, calibratedProb);
+                    }
+                    double logit = hasWinner && winIsEv ? Math.Min(refLogit, rawScore) : rawScore;
+                    return (logit, ScoreToProb(logit));
+                }
+
+                foreach (var lane in bestLanes)
+                {
+                    if (lane == null) continue;
+                    bool hasRootQ = visits[lane.RootIndex] > 0 && double.IsFinite(resultBestQ[lane.RootIndex]);
+                    double s = hasRootQ ? resultBestQ[lane.RootIndex] : lane.RecordedScore;
+                    bool fromEvAdjusted = hasRootQ && evAdjustedScores != null && evAdjustedScores.ContainsKey(lane.RootIndex);
+                    var (normScore, normProb) = NormalizeNonEv(s, fromEvAdjusted);
+                    Consider(lane, normScore, normProb, isEv: false);
+                }
+                if (capturedLanes != null)
+                    foreach (var lane in capturedLanes)
+                    {
+                        var (normScore, normProb) = NormalizeNonEv(lane.RecordedScore, fromEvAdjustedRoot: false);
+                        Consider(lane, normScore, normProb, isEv: false);
+                    }
+
+                return byPath
+                    .OrderByDescending(kv => string.Equals(kv.Key, winnerKey, StringComparison.Ordinal))
+                    .ThenByDescending(kv => kv.Value.IsEv)
+                    .ThenByDescending(kv => kv.Value.Score)
+                    .ThenByDescending(kv => kv.Value.Prob)
+                    .Take(5)
+                    .Select(kv =>
+                    {
+                        var (lane, score, prob, isEv) = kv.Value;
+                        var pathRoot = lane.WorldIndex == 0 ? root : secondRoot;
+                        var pathArr = lane.Path.ToArray();
+                        bool touched = HasTouchedMetadataOnly(pathRoot, game, pathArr);
+                        return new AutoRankedPath(lane.RootIndex, pathArr, pathRoot, score, prob, touched, isEv);
+                    })
+                    .ToArray();
             }
 
             void Explain(int chosen)

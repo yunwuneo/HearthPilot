@@ -618,7 +618,7 @@ internal static partial class TurnValueExperiment
 
         List<SrbRootRecord> SampleGame(int seed, int primarySeat)
         {
-            var (primary, opponent) = V7DeckPair(run.Decks, seed);
+            var (primary, opponent) = run.DeckPair(seed);
             var game = CreateGame(primary, opponent, primarySeat, seed, run.Meta);
             var trace = ComboTrace(run, seed, primarySeat, primary, opponent);
             ImportedDeck[] decks = [null, primarySeat == 1 ? primary : opponent, primarySeat == 2 ? primary : opponent];
@@ -810,7 +810,7 @@ internal static partial class TurnValueExperiment
 
         List<SrbRootRecord> CompareGame(int seed, int seat)
         {
-            var (primary, opponent) = V7DeckPair(run.Decks, seed);
+            var (primary, opponent) = run.DeckPair(seed);
             var (deck1, deck2) = seat == 1 ? (primary, opponent) : (opponent, primary);
             var game = CreateGame(primary, opponent, seat, seed, run.Meta);
             var trace = ComboTrace(run, seed, seat, primary, opponent);

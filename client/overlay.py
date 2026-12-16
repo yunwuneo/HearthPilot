@@ -116,6 +116,123 @@ def _deck_code(profile):
 
 
 
+_SOURCE_LABELS = {
+    "tier0": "狂野·本地快路径",
+    "tier0_fast": "狂野·本地快路径",
+    "local_fast": "狂野·本地快路径",
+    "wild_local": "狂野·本地快路径",
+    "local": "狂野·本地快路径",
+    "tier1": "狂野·策略融合",
+    "tier1_fused": "狂野·策略融合",
+    "llm_fused": "狂野·策略融合",
+    "wild_fused": "狂野·策略融合",
+    "fused": "狂野·策略融合",
+    "tier2": "狂野·缺卡修正",
+    "tier2_fallback": "狂野·缺卡修正",
+    "tier2_fix": "狂野·缺卡修正",
+    "missing_card_fix": "狂野·缺卡修正",
+    "circuit_open": "已熔断回退本地",
+    "circuit_breaker": "已熔断回退本地",
+    "fallback_local": "已熔断回退本地",
+    "cb_open": "已熔断回退本地",
+}
+
+
+def _format_decision_source(resp):
+    for key in ("fusionTier", "decisionSource"):
+        raw = resp.get(key)
+        if isinstance(raw, str) and raw.strip():
+            text = raw.strip()
+            mapped = _SOURCE_LABELS.get(text.lower())
+            if mapped:
+                return mapped
+            if key == "fusionTier" or not resp.get("fusionTier"):
+                return text
+    raw = resp.get("decisionSource")
+    return raw.strip() if isinstance(raw, str) and raw.strip() else ""
+
+
+def _format_reason(resp):
+    raw = resp.get("reason") or resp.get("reasoning") or ""
+    if not isinstance(raw, str):
+        return ""
+    compact = " ".join(raw.split())
+    if len(compact) > 200:
+        compact = compact[:197] + "…"
+    return compact
+
+
+def _pick_num(mapping, *keys):
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return val
+    return None
+
+
+def _pick_int(mapping, *keys):
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
+def _format_tokens(tokens):
+    if tokens >= 1000:
+        return f"{tokens / 1000:.1f}k tok"
+    return f"{tokens} tok"
+
+
+def _format_cost_summary(resp):
+    cs = resp.get("costSummary")
+    if not cs:
+        return ""
+    if isinstance(cs, str):
+        return cs.strip()
+    if not isinstance(cs, dict):
+        return str(cs)
+    parts = []
+    match_usd = _pick_num(cs, "match_usd", "matchUsd")
+    session_usd = _pick_num(cs, "session_usd", "sessionUsd", "totalUsd", "totalCostUsd", "usd", "cost")
+    match_calls = _pick_int(cs, "match_calls", "matchCalls")
+    max_calls = _pick_int(cs, "max_calls_per_match", "maxCallsPerMatch")
+    session_calls = _pick_int(cs, "session_calls", "sessionCalls", "calls", "requests")
+
+    if match_usd is not None:
+        match_part = f"本局 ${match_usd:.4f}"
+        if match_calls is not None:
+            if max_calls is not None and max_calls > 0:
+                match_part += f" ({match_calls}/{max_calls}次)"
+            else:
+                match_part += f" ({match_calls}次)"
+        parts.append(match_part)
+        if session_usd is not None:
+            parts.append(f"会话 ${session_usd:.4f}")
+    else:
+        if session_usd is not None:
+            parts.append(f"${session_usd:.4f}")
+        if session_calls is not None:
+            parts.append(f"{session_calls}次")
+        elif match_calls is not None:
+            parts.append(f"{match_calls}次")
+
+    in_tok = _pick_int(cs, "session_input_tokens", "sessionInputTokens", "match_input_tokens", "matchInputTokens")
+    out_tok = _pick_int(cs, "session_output_tokens", "sessionOutputTokens", "match_output_tokens", "matchOutputTokens")
+    if in_tok is not None or out_tok is not None:
+        tokens = (in_tok or 0) + (out_tok or 0)
+    else:
+        tokens = _pick_int(cs, "total_tokens", "totalTokens", "tokens")
+    if tokens is not None and tokens > 0:
+        parts.append(_format_tokens(tokens))
+
+    if cs.get("tripped"):
+        reason = str(cs.get("trip_reason") or cs.get("tripReason") or "").strip()
+        parts.append(f"已熔断（{reason}）" if reason else "已熔断")
+
+    return " · ".join(parts)
+
+
 CLASS_NAMES_ZH = {
     "DEATHKNIGHT": "死亡骑士",
     "DEMONHUNTER": "恶魔猎手",
@@ -141,6 +258,7 @@ class AdvisorOverlayApp:
         self.ui_queue = queue.Queue()
         self.tracker_lock = threading.Lock()
         self.request_lock = threading.Lock()
+        self._submit_lock = threading.Lock()
         self.tracker = self._new_tracker(self.profile)
         self.menu_tracker = MenuLogTracker()
         self.boot_gen = 0
@@ -153,6 +271,8 @@ class AdvisorOverlayApp:
         self.current_log_path = None
         self.last_winrate = None
         self.req_seq = 0
+        self.active_req_id = None
+        self.last_rendered_seq = None
         self.last_scheduled_sig = None
         self.turn_eval_count = 0
         self.last_eval_turn = -1
@@ -166,6 +286,7 @@ class AdvisorOverlayApp:
             deck_name=profile["deck_name"],
             own_deck_cards=profile.get("own_deck_cards", []),
             deck_code=_deck_code(profile),
+            pad_unknown_deck=(profile.get("mode", "standard") != "wild_hybrid"),
         )
 
     def _active_cfg(self):
@@ -195,6 +316,8 @@ class AdvisorOverlayApp:
             return f"预备【{src}】"
         if t == "TRADE_CARD":
             return f"交易【{src}】"
+        if t == "FORGE_CARD":
+            return f"锻造【{src}】"
         if t == "MINION_ATTACK":
             return f"【{src}】攻击 → {tgt}"
         if t == "HERO_ATTACK":
@@ -203,6 +326,10 @@ class AdvisorOverlayApp:
             return "英雄技能" + (f" → {tgt}" if tgt else "")
         if t == "ACTIVATE_LOCATION":
             return f"激活地标【{src}】" + (f" → {tgt}" if tgt else "")
+        if t == "ACTIVATE_TITAN":
+            ab = self._cname(step.get("ability") or step.get("subOptionCardId") or "")
+            ab_txt = f" · {ab}" if ab else ""
+            return f"激活泰坦【{src}】{ab_txt}" + (f" → {tgt}" if tgt else "")
         if t == "ACTIVATE_OLD_GOD":
             ab = self._cname(step.get("ability", "")) if step.get("ability") else ""
             ab_txt = f" · {ab}" if ab else ""
@@ -329,6 +456,8 @@ class AdvisorOverlayApp:
         self.text.tag_configure("step", foreground="#f8fafc", font=(UI_FONT, 10, "bold"))
         self.text.tag_configure("alt", foreground="#9fb3c8", font=(UI_FONT, 9))
         self.text.tag_configure("badge", foreground="#06d6a0", font=(UI_FONT, 9, "bold"))
+        self.text.tag_configure("reason", foreground="#cbd5e1", font=(UI_FONT, 9))
+        self.text.tag_configure("cost", foreground="#9aa4bf", font=(UI_FONT, 8))
         self.text.tag_configure("warn", foreground="#ffb703", font=(UI_FONT, 8))
 
         footer = tk.Frame(body, bg="#141722")
@@ -471,7 +600,9 @@ class AdvisorOverlayApp:
     def _profile_menu_entries(self):
         for name in list_profiles(self.cfg):
             _, pcfg = resolve_profile_config(self.cfg, name)
-            has_model = bool((pcfg.get("model") or "").strip())
+            has_model = bool((pcfg.get("model") or "").strip()) or (
+                pcfg.get("mode") == "wild_hybrid" and bool(pcfg.get("backend_command"))
+            )
             prefix = "✓ " if name == self.active_profile else "   "
             suffix = "" if has_model else " (待配置模型)"
             yield name, f"{prefix}{name}{suffix}"
@@ -577,8 +708,14 @@ class AdvisorOverlayApp:
         with self.tracker_lock:
             self.active_profile, self.profile = resolve_profile_config(self.cfg, profile_name)
             deck_name = self.profile["deck_name"]
-            self.tracker.set_deck(deck_name, self.profile.get("own_deck_cards", []), _deck_code(self.profile))
-            self._invalidate_advice()
+            self.tracker.set_deck(
+                deck_name,
+                self.profile.get("own_deck_cards", []),
+                _deck_code(self.profile),
+                pad_unknown_deck=(self.profile.get("mode", "standard") != "wild_hybrid"),
+            )
+            cancel_target = self._invalidate_advice_locked()
+        self._cancel_streaming_request(*cancel_target)
         self._save_settings()
         self._clear_advice("正在切换模型…")
         self.title_lbl.configure(text=f" {deck_name} 助手")
@@ -613,7 +750,9 @@ class AdvisorOverlayApp:
         color = "#06d6a0"
         message = f"模型已就绪：{profile['deck_name']}"
         event = "model_ready"
-        if not (profile.get("model") or "").strip():
+        has_model = bool((profile.get("model") or "").strip())
+        wild_cmd = profile.get("mode") == "wild_hybrid" and bool(profile.get("backend_command"))
+        if not has_model and not wild_cmd:
             color, error, event = "#f5b041", "当前配置尚未指定模型", "model_missing"
         else:
             try:
@@ -638,9 +777,35 @@ class AdvisorOverlayApp:
         elif daemon is not None:
             daemon.stop()
 
+    def _get_submit_lock(self):
+        lock = getattr(self, "_submit_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._submit_lock = lock
+        return lock
+
+    @staticmethod
+    def _cancel_streaming_request(daemon, prev_req_id):
+        if (
+            prev_req_id is not None
+            and daemon is not None
+            and getattr(daemon, "supports_streaming", False)
+            and hasattr(daemon, "cancel")
+        ):
+            daemon.cancel(prev_req_id)
+
+    def _invalidate_advice_locked(self):
+        with self._get_submit_lock():
+            self.req_seq += 1
+            self.last_scheduled_sig = None
+            prev_req_id = getattr(self, "active_req_id", None)
+            self.active_req_id = None
+            daemon = getattr(self, "daemon", None)
+        return daemon, prev_req_id
+
     def _invalidate_advice(self):
-        self.req_seq += 1
-        self.last_scheduled_sig = None
+        daemon, prev_req_id = self._invalidate_advice_locked()
+        self._cancel_streaming_request(daemon, prev_req_id)
 
     def _watch_power_log(self):
         try:
@@ -677,8 +842,9 @@ class AdvisorOverlayApp:
                                 self.current_log_path = None
                                 self.tracker.reset()
                                 self.menu_tracker = MenuLogTracker()
-                                self._invalidate_advice()
+                                cancel_target = self._invalidate_advice_locked()
                                 self.ui_queue.put(("session_changed", None))
+                            self._cancel_streaming_request(*cancel_target)
                             next_menu_poll = 0
                             _trace("session_changed")
                         if stream is None and latest is not None and latest.is_file():
@@ -727,6 +893,7 @@ class AdvisorOverlayApp:
 
     def _poll_menu(self, session):
         labels = {"LOGIN": "登录", "HUB": "主菜单", "TOURNAMENT": "对战菜单", "GAMEPLAY": "对局"}
+        cancel_target = None
         with self.tracker_lock:
             previous = self.menu_tracker.scene
             self.menu_tracker.poll(session)
@@ -736,10 +903,13 @@ class AdvisorOverlayApp:
                 if (self.menu_tracker.prev_scene == "GAMEPLAY"
                         and scene in ("LOGIN", "HUB", "TOURNAMENT")):
                     self.tracker.in_game = False
-                    self._invalidate_advice()
+                    cancel_target = self._invalidate_advice_locked()
                     self.ui_queue.put(("game_over", None))
+        if cancel_target is not None:
+            self._cancel_streaming_request(*cancel_target)
 
     def _feed_live_line(self, line):
+        cancel_target = None
         with self.tracker_lock:
             try:
                 event = self.tracker.feed_line(line)
@@ -747,15 +917,19 @@ class AdvisorOverlayApp:
                 _trace("log_parse_error")
                 return None
             if event and event[0] in ("game_start", "game_over"):
-                self._invalidate_advice()
+                cancel_target = self._invalidate_advice_locked()
                 self.ui_queue.put((event[0], None))
                 if event[0] == "game_start":
                     self.menu_tracker.mark_gameplay()
                 _trace("match_started" if event[0] == "game_start" else "match_ended")
-            return event
+        if cancel_target is not None:
+            self._cancel_streaming_request(*cancel_target)
+        return event
 
     def _request_current_advice(self):
         # Evaluate settled snapshots at EOF so historical turns do not trigger requests.
+        cancel_target = None
+        submit_req = None
         with self.tracker_lock:
             tracker = self.tracker
             if not self.model_ready or not tracker.in_game or tracker.block_depth:
@@ -776,11 +950,17 @@ class AdvisorOverlayApp:
                 signature = ("advise", tracker.match_generation, state)
             else:
                 if self.last_scheduled_sig is not None:
-                    self._invalidate_advice()
-                return
-            if signature != self.last_scheduled_sig:
+                    cancel_target = self._invalidate_advice_locked()
+                else:
+                    return
+            if cancel_target is None and signature != self.last_scheduled_sig:
                 self.last_scheduled_sig = signature
-                self._submit_advice(request or tracker.build_advise_request())
+                submit_req = request or tracker.build_advise_request()
+        if cancel_target is not None:
+            self._cancel_streaming_request(*cancel_target)
+            return
+        if submit_req is not None:
+            self._submit_advice(submit_req)
 
     @staticmethod
     def _advise_meta(request):
@@ -795,14 +975,24 @@ class AdvisorOverlayApp:
         }
 
     def _submit_advice(self, request):
-        self.req_seq += 1
+        with self._get_submit_lock():
+            self.req_seq += 1
+            seq = self.req_seq
+            daemon = getattr(self, "daemon", None)
+            prev_req_id = getattr(self, "active_req_id", None)
+            if daemon is not None and getattr(daemon, "supports_streaming", False) and hasattr(daemon, "cancel"):
+                self.active_req_id = f"req-{seq}"
+            else:
+                self.active_req_id = None
+        self._cancel_streaming_request(daemon, prev_req_id)
         threading.Thread(
             target=self._run_request,
-            args=(request, self.req_seq, self.daemon),
+            args=(request, seq, daemon),
             daemon=True,
         ).start()
 
     def _manual_advise(self):
+        submit_req = None
         with self.tracker_lock:
             if not self.tracker.in_game:
                 self.footer_var.set("当前未检测到进行中的对局")
@@ -810,10 +1000,56 @@ class AdvisorOverlayApp:
                 self.footer_var.set(self.boot_error or "模型尚未就绪")
             else:
                 request = self.tracker.advisor_request()
-                self._submit_advice(request or self.tracker.build_advise_request())
+                submit_req = request or self.tracker.build_advise_request()
+        if submit_req is not None:
+            self._submit_advice(submit_req)
 
     def _run_request(self, request, seq, daemon):
+        received = threading.Event()
         try:
+            if getattr(daemon, "supports_streaming", False) and hasattr(daemon, "request_staged"):
+                req_id = f"req-{seq}"
+                final_received = threading.Event()
+
+                def on_update(raw_resp):
+                    received.set()
+                    if "final" in raw_resp:
+                        is_final = bool(raw_resp["final"])
+                    elif raw_resp.get("phase") == "local_fast":
+                        is_final = False
+                    else:
+                        is_final = True
+                    if is_final:
+                        final_received.set()
+                    if seq != self.req_seq or not self.running:
+                        return
+                    response = dict(raw_resp)
+                    response["_req_seq"] = seq
+                    response["_meta"] = self._advise_meta(request)
+                    if request.get("type") == "mulligan":
+                        response["_mulligan_meta"] = {
+                            "opponentClass": request.get("opponentClass", ""),
+                            "hasCoin": bool(request.get("hasCoin")),
+                        }
+                    self.ui_queue.put(("response", response))
+
+                with self._get_submit_lock():
+                    if seq != self.req_seq or not self.running:
+                        return
+                    self.active_req_id = req_id
+                    self.ui_queue.put(("request_status", (seq, "#f5b041", "正在快速推演当前局面…")))
+                    done = daemon.request_staged(request, req_id, on_update)
+                if done is not None:
+                    done.wait()
+                if seq == self.req_seq and self.running:
+                    if not received.is_set():
+                        _trace("request_error")
+                        self.ui_queue.put(("request_status", (seq, "#e74c3c", "局面评估失败")))
+                    elif not final_received.is_set():
+                        _trace("request_error")
+                        self.ui_queue.put(("request_status", (seq, "#e74c3c", "融合阶段中断，已保留本地快推")))
+                return
+
             with self.request_lock:
                 if seq != self.req_seq or not self.running:
                     return
@@ -829,7 +1065,8 @@ class AdvisorOverlayApp:
             self.ui_queue.put(("response", response))
         except Exception:
             _trace("request_error")
-            self.ui_queue.put(("request_status", (seq, "#e74c3c", "局面评估失败")))
+            msg = "融合阶段中断，已保留本地快推" if received.is_set() else "局面评估失败"
+            self.ui_queue.put(("request_status", (seq, "#e74c3c", msg)))
 
     def _pick_logs_dir(self):
         directory = filedialog.askdirectory(title="选择炉石安装目录或 Logs 目录")
@@ -847,8 +1084,9 @@ class AdvisorOverlayApp:
             if not self.model_ready:
                 self.footer_var.set(self.boot_error or "模型尚未就绪")
                 return
-            self.req_seq += 1
+            cancel_target = self._invalidate_advice_locked()
             seq, daemon, profile = self.req_seq, self.daemon, self.profile
+        self._cancel_streaming_request(*cancel_target)
 
         def worker():
             tracker = self._new_tracker(profile)
@@ -936,7 +1174,12 @@ class AdvisorOverlayApp:
             self.footer_var.set("评估失败")
             return
 
-        self.dot.configure(fg="#06d6a0")
+        is_phase1 = resp.get("phase") == "local_fast" and resp.get("final") is False
+        self.dot.configure(fg="#f5b041" if is_phase1 else "#06d6a0")
+        source_label = _format_decision_source(resp)
+        reason_text = _format_reason(resp)
+        cost_text = _format_cost_summary(resp)
+
         if resp.get("type") == "mulligan":
             self.banner_lbl.pack_forget()
             mm = resp.get("_mulligan_meta") or {}
@@ -946,7 +1189,10 @@ class AdvisorOverlayApp:
                 self.post_var.set(f"换牌阶段建议 · 对手：{opp_cls} · {order_txt}")
             else:
                 self.post_var.set("换牌阶段建议")
-            spans = [("heading", "建议保留：\n")]
+            spans = []
+            if source_label:
+                spans.append(("badge", f"◈ {source_label}\n"))
+            spans.append(("heading", "建议保留：\n"))
             for c in resp.get("keep", []):
                 cid = c.get("CardId") or c.get("cardId") or ""
                 cost = c.get("Cost", c.get("cost", 0))
@@ -958,8 +1204,12 @@ class AdvisorOverlayApp:
                 cid = c.get("CardId") or c.get("cardId") or ""
                 cost = c.get("Cost", c.get("cost", 0))
                 spans.append(("alt", f"  ✕ {self._cname(cid)} ({cost}费)\n"))
+            if reason_text:
+                spans.append(("reason", f"\n💡 理由：{reason_text}\n"))
+            if cost_text:
+                spans.append(("cost", f"💰 费用：{cost_text}\n"))
             self._apply_spans(spans)
-            self.footer_var.set("换牌建议已生成")
+            self.footer_var.set("本地快推 · 等待融合..." if is_phase1 else "换牌建议已生成")
             return
 
         if resp.get("type") == "choose":
@@ -967,7 +1217,10 @@ class AdvisorOverlayApp:
             self.banner_lbl.pack_forget()
             src_name = self._cname(resp.get("source", ""))
             self.post_var.set(f"发现 / 抉择建议{f'（来源：{src_name}）' if src_name else ''}")
-            spans = [("heading", "推荐选择：\n")]
+            spans = []
+            if source_label:
+                spans.append(("badge", f"◈ {source_label}\n"))
+            spans.append(("heading", "推荐选择：\n"))
             for i, opt in enumerate(resp.get("options", []), start=1):
                 nm = self._cname(opt["cardId"])
                 cost = opt.get("cost", 0)
@@ -979,9 +1232,13 @@ class AdvisorOverlayApp:
                     has_winrate = any(isinstance(opt.get(key), (int, float)) for key in ("winProb", "winrateDelta"))
                     suffix = "  ⚡可斩杀！" + (suffix if has_winrate else "")
                 spans.append((tag, f"{prefix}{nm} ({cost}费){suffix}\n"))
+            if reason_text:
+                spans.append(("reason", f"\n💡 理由：{reason_text}\n"))
+            if cost_text:
+                spans.append(("cost", f"💰 费用：{cost_text}\n"))
             self._apply_spans(spans)
             ms = resp.get("elapsedMs", 0)
-            self.footer_var.set(f"发现推荐完成 · {ms/1000:.2f} 秒")
+            self.footer_var.set("本地快推 · 等待融合..." if is_phase1 else f"发现推荐完成 · {ms/1000:.2f} 秒")
             return
 
         # Advise response
@@ -996,19 +1253,23 @@ class AdvisorOverlayApp:
 
         spans = []
         meta = resp.get("_meta")
+        req_seq = resp.get("_req_seq")
         if meta:
             t_num = meta["turn"]
             if t_num != self.last_eval_turn:
                 self.last_eval_turn = t_num
                 self.turn_eval_count = 1
-            else:
+            elif req_seq is None or req_seq != getattr(self, "last_rendered_seq", None):
                 self.turn_eval_count += 1
+            self.last_rendered_seq = req_seq
             ts = time.strftime("%H:%M:%S")
             spans.append((
                 "meta",
                 f"T{t_num} · 剩余 {meta['mana_avail']}/{meta['mana_total']} 费 · 手牌 {meta['hand_count']} 张 · 本回合第 {self.turn_eval_count} 次实时重算 ({ts})\n\n"
             ))
 
+        if source_label:
+            spans.append(("badge", f"◈ {source_label}\n"))
         if resp.get("rerankerChanged"):
             spans.append(("badge", "★ 已启用卡牌模型重排（修正了原版搜索首选）\n"))
 
@@ -1028,14 +1289,23 @@ class AdvisorOverlayApp:
                 dstr = self._format_candidate_score(c, index == 0)
                 spans.append(("alt", f"  · {self._fmt_step(c['step'])}  ({dstr})\n"))
 
+        if reason_text:
+            spans.append(("reason", f"\n💡 理由：{reason_text}\n"))
+
         warns = resp.get("warnings", [])
         if warns:
             spans.append(("warn", "\n⚠ " + "\n⚠ ".join(warns) + "\n"))
 
+        if cost_text:
+            spans.append(("cost", f"\n💰 费用：{cost_text}\n"))
+
         self._apply_spans(spans)
         ms = resp.get("elapsedMs", 0)
         nodes = resp.get("nodes", 0)
-        self.footer_var.set(f"评估完成 · {nodes} 节点 · {ms/1000:.2f} 秒 · {self._active_cfg().get('deck_name', '')}")
+        if is_phase1:
+            self.footer_var.set("本地快推 · 等待融合...")
+        else:
+            self.footer_var.set(f"评估完成 · {nodes} 节点 · {ms/1000:.2f} 秒 · {self._active_cfg().get('deck_name', '')}")
 
     def _apply_spans(self, spans):
         self.text.configure(state=tk.NORMAL)
@@ -1053,6 +1323,7 @@ class AdvisorOverlayApp:
             self._apply_spans([])
         self.turn_eval_count = 0
         self.last_eval_turn = -1
+        self.last_rendered_seq = None
 
     def _poll_ui_queue(self):
         for _ in range(100):

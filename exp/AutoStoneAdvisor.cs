@@ -18,6 +18,13 @@ internal static partial class TurnValueExperiment
             throw new ArgumentException("Expected model=gpu:127.0.0.1:PORT/0.");
         using var model = new AutoStoneGpuClient(modelSpec);
         string label = options.GetValueOrDefault("label", "Stage5-R1");
+        string format = options.GetValueOrDefault("format", "standard").Trim().ToLowerInvariant();
+        if (format is not ("standard" or "wild"))
+            throw new ArgumentException($"Unsupported format '{format}'. Expected standard or wild.");
+        string wildOverlay = options.GetValueOrDefault("wild_overlay", null);
+        bool wildMode = format == "wild" || !string.IsNullOrEmpty(wildOverlay);
+        if (wildMode)
+            WildMetadataRegistry.Initialize(wildOverlay);
         int lethalMs = V7Int(options, "lethal_ms", 15);
         int mullDraws = V7Int(options, "mull_draws", 16);
         options.TryAdd("search_mode", "gumbel");
@@ -41,7 +48,8 @@ internal static partial class TurnValueExperiment
         LiveTurnPlan plan = null;
 
         Write(new { status = "ready", model = label, backend = "autostone", eotEval = search.EotEval,
-            rolloutK = search.RolloutK, supportsWinrate = true, decks = decks.Select(d => d.Label).ToArray() });
+            rolloutK = search.RolloutK, supportsWinrate = true, format, wildOverlayCards = WildMetadataRegistry.Count,
+            decks = decks.Select(d => d.Label).ToArray() });
         string line;
         while ((line = Console.ReadLine()) != null)
         {
@@ -68,9 +76,31 @@ internal static partial class TurnValueExperiment
             bool choiceRequest = req.PendingChoice || type == "choose";
             if (plan != null && !KeepLivePlan(plan, req, type, choiceRequest))
                 plan = null;
-            var primary = !string.IsNullOrEmpty(req.DeckCode)
-                ? ImportedDeck.Parse(req.DeckName ?? "Custom", req.DeckCode, meta)
-                : deckByName.GetValueOrDefault(req.DeckName ?? "", decks[0]);
+            ImportedDeck primary;
+            if (!string.IsNullOrEmpty(req.DeckCode))
+            {
+                if (wildMode)
+                {
+                    var fallbackClass = ParseCardClass(req.OwnHero?.Class);
+                    try
+                    {
+                        primary = ImportedDeck.Parse(req.DeckName ?? "Custom", req.DeckCode, meta,
+                            allowWild: true, fallbackHeroClass: fallbackClass);
+                    }
+                    catch (Exception ex) when (ex is ArgumentException or InvalidDataException)
+                    {
+                        primary = BuildWildFallbackDeck(req, decks, fallbackClass);
+                    }
+                }
+                else
+                {
+                    primary = ImportedDeck.Parse(req.DeckName ?? "Custom", req.DeckCode, meta, allowWild: false);
+                }
+            }
+            else
+            {
+                primary = deckByName.GetValueOrDefault(req.DeckName ?? "", decks[0]);
+            }
             if (type == "mulligan")
             {
                 var offered = req.Offered.Select(c => new MulliganCard(c.EntityId, c.CardId, c.Cost)).ToArray();
@@ -90,18 +120,23 @@ internal static partial class TurnValueExperiment
             var enemyClass = ParseCardClass(req.EnemyHero.Class);
             var opponent = decks.FirstOrDefault(d => d.Hero.Class == enemyClass) ?? decks[0];
             if (type == "choose")
-                return AutoAdvisorChoose(req, meta, primary, opponent, brain, model.EvaluateValues, label, lethalMs, sw);
+                return AutoAdvisorChoose(req, meta, primary, opponent, brain, model.EvaluateValues, label, lethalMs, sw, wildMode);
 
             var posterior = DeckInference.Posterior(enemyClass, played, brain.ExcludedDecks)
                 .OrderByDescending(p => p.Value).Take(3)
                 .Select(p => new { deck = p.Key.StartsWith("lab:") ? p.Key[4..] : p.Key, prob = Math.Round(p.Value, 3) })
                 .ToArray();
             var warnings = new List<string>();
+            var severeWarnings = new List<string>();
+            var metadataOnlySet = new HashSet<string>(StringComparer.Ordinal);
             var liveIds = new Dictionary<int, int>();
             bool valueOnly = type is "winrate" or "evaluate";
             bool ownTurn = !valueOnly || (req.IsOwnTurn ?? (((req.Turn & 1) == 1) == req.WeWentFirst));
-            var game = BuildLiveSnapshot(req, meta, warnings, out var labels, liveIds, ownTurn);
-            if (plan != null && !choiceRequest && (!ownTurn || warnings.Count > 0 || req.EnemySecretCount > 0 ||
+            var game = BuildLiveSnapshot(req, meta, warnings, out var labels, liveIds, ownTurn,
+                wildMode, metadataOnlySet, severeWarnings);
+            bool hasSevereWarning = wildMode ? severeWarnings.Count > 0 : warnings.Count > 0;
+            bool boardMetadataOnly = wildMode && HasBoardOrSecretMetadataOnly(game);
+            if (plan != null && !choiceRequest && (!ownTurn || hasSevereWarning || boardMetadataOnly || req.EnemySecretCount > 0 ||
                 plan.Signature != LivePlanSignature(game)))
                 plan = null;
             var own = game.Player1;
@@ -112,7 +147,7 @@ internal static partial class TurnValueExperiment
             trace.Log(3 - own.PlayerId).MarkHistorySynchronized(game);
             trace.BeforeDecision(game);
             var facts = trace.Facts(game, own);
-            var deck = AutoAdvisorDeck(req);
+            var deck = AutoAdvisorDeck(req, wildMode);
             if (valueOnly)
             {
                 if (plan != null && !choiceRequest && !BindLivePlan(plan, game, liveIds, out _)) plan = null;
@@ -145,6 +180,7 @@ internal static partial class TurnValueExperiment
                 else if (reused.Type != PlayerTaskType.ACTIVATE_OLD_GOD) renderedPlan[0] = step;
                 plan = AdvanceLivePlan(cached.NextRoot, cached.Actions, bound, req.MatchId, req.Turn,
                     cached.Score, cached.RootValue, cached.WinProb);
+                string[] reusedMetaCards = metadataOnlySet.OrderBy(id => id, StringComparer.Ordinal).ToArray();
                 return new
                 {
                     ok = true, type = "advise", lethal = false, rerankerChanged = false, drawFirstReordered = false,
@@ -152,6 +188,25 @@ internal static partial class TurnValueExperiment
                     line = renderedPlan,
                     candidates = new[] { new { step = renderedPlan[0], score = Math.Round(cached.Score, 4),
                         delta = 0d, winProb = Math.Round(cached.WinProb, 4), winrateDelta = 0d } },
+                    topLines = new[]
+                    {
+                        new
+                        {
+                            id = "L1",
+                            line = renderedPlan,
+                            score = Math.Round(cached.Score, 4),
+                            delta = 0d,
+                            winProb = Math.Round(cached.WinProb, 4),
+                            touchedMetadataOnly = false
+                        }
+                    },
+                    fidelity = new
+                    {
+                        highFidelity = true,
+                        metadataOnlyCount = reusedMetaCards.Length,
+                        metadataOnlyCards = reusedMetaCards,
+                        touchedByTopLine = false
+                    },
                     winProb = cached.WinProb, neuralWinProb = ScoreToProb(cached.RootValue), neuralLogit = cached.RootValue,
                     posterior, warnings = warnings.Distinct().ToArray()
                 };
@@ -201,17 +256,92 @@ internal static partial class TurnValueExperiment
                 lethal ? 1_000_000 : legacyScore ?? rootValue;
             double top = Score(chosen);
             bool deltaMode = !search.UseBeamEv && search.EotEval == "delta";
-            double winProb = lethal ? 1 : deltaMode ? neuralWinProb : ScoreToProb(top);
-            if (search.PlanReuse && !lethal && !req.PendingChoice && own.Choice == null &&
-                req.IsOwnTurn != false && req.MatchId > 0 && warnings.Count == 0 && req.EnemySecretCount == 0 &&
-                result?.Path is { Length: > 1 } selected && rootAction.Equals(selected[0]))
+            bool evRerankResult = result?.TopPaths is { Length: > 0 } tp && tp[0].IsEvProbability;
+            double winProb = lethal ? 1
+                : (wildMode && evRerankResult) ? result.TopPaths[0].WinProb
+                : deltaMode ? neuralWinProb : ScoreToProb(top);
+
+            TopLineDto[] topLines;
+            if (result?.TopPaths is { Length: > 0 } topPaths)
+            {
+                double topLineScore = topPaths[0].Score;
+                topLines = topPaths.Select((rankedPath, idx) =>
+                {
+                    object[] steps;
+                    if (idx == 0)
+                    {
+                        steps = rendered;
+                    }
+                    else
+                    {
+                        var first = DescribeStep(game, rankedPath.Path[0], labels, liveIds);
+                        if (rankedPath.Path.Length == 1 && rankedPath.Path[0].Type != PlayerTaskType.ACTIVATE_OLD_GOD)
+                        {
+                            steps = [first];
+                        }
+                        else
+                        {
+                            steps = rankedPath.PathRoot != null
+                                ? DescribeLine(rankedPath.PathRoot, rankedPath.Path, labels, liveIds, 12)
+                                : DescribeLine(game, rankedPath.Path, labels, liveIds, 12);
+                            if (steps.Length == 0) steps = [first];
+                            else if (rankedPath.Path[0].Type != PlayerTaskType.ACTIVATE_OLD_GOD) steps[0] = first;
+                        }
+                    }
+                    double lineScore = idx == 0 ? top : rankedPath.Score;
+                    double lineProb = idx == 0 ? winProb
+                        : (wildMode && evRerankResult) ? rankedPath.WinProb
+                        : rankedPath.IsEvProbability ? rankedPath.WinProb
+                        : (lethal && lineScore >= 1e5 ? 1d : deltaMode ? ScoreToProb(rootValue + lineScore - topLineScore) : ScoreToProb(lineScore));
+                    return new TopLineDto(
+                        $"L{idx + 1}",
+                        steps,
+                        Math.Round(lineScore, 4),
+                        Math.Round(idx == 0 ? 0d : lineScore - topLineScore, 4),
+                        Math.Round(lineProb, 4),
+                        rankedPath.TouchedMetadataOnly);
+                }).ToArray();
+            }
+            else
+            {
+                bool touchedSingle = HasTouchedMetadataOnly(result?.PathRoot, game, result?.Path ?? [rootAction]);
+                topLines =
+                [
+                    new TopLineDto("L1", rendered, Math.Round(top, 4), 0d, Math.Round(winProb, 4), touchedSingle)
+                ];
+            }
+
+            bool touchedByTopLine = topLines.Length > 0 && topLines[0].TouchedMetadataOnly;
+            string[] metaCards = metadataOnlySet.OrderBy(id => id, StringComparer.Ordinal).ToArray();
+            var fidelity = new
+            {
+                highFidelity = !touchedByTopLine,
+                metadataOnlyCount = metaCards.Length,
+                metadataOnlyCards = metaCards,
+                touchedByTopLine
+            };
+
+            bool canCachePlan = search.PlanReuse && !lethal && !req.PendingChoice && own.Choice == null &&
+                req.IsOwnTurn != false && req.MatchId > 0 && req.EnemySecretCount == 0 &&
+                (wildMode ? (!hasSevereWarning && !touchedByTopLine) : warnings.Count == 0);
+            if (canCachePlan && result?.Path is { Length: > 1 } selected && rootAction.Equals(selected[0]))
                 plan = AdvanceLivePlan(result.PathRoot, selected, liveIds, req.MatchId, req.Turn, top, rootValue, winProb);
             var ranked = Enumerable.Range(0, tasks.Length).Where(i => result?.Visits[i] > 0)
                 .OrderByDescending(i => result.BestQ[i]).Take(3).DefaultIfEmpty(chosen);
             var candidates = ranked.Select(i =>
             {
                 double score = Score(i);
-                double prob = deltaMode ? ScoreToProb(rootValue + score - top) : ScoreToProb(score);
+                double prob;
+                if (wildMode && evRerankResult)
+                {
+                    var topMatch = result?.TopPaths?.FirstOrDefault(p => p.RootIndex == i);
+                    prob = topMatch != null ? topMatch.WinProb
+                        : deltaMode ? Math.Min(winProb, ScoreToProb(rootValue + score)) : ScoreToProb(score);
+                }
+                else
+                {
+                    prob = deltaMode ? ScoreToProb(rootValue + score - top) : ScoreToProb(score);
+                }
                 return new { step = DescribeStep(game, BotAction.From(tasks[i]), labels, liveIds),
                     score = Math.Round(score, 4), delta = Math.Round(score - top, 4),
                     winProb = Math.Round(prob, 4), winrateDelta = Math.Round(prob - winProb, 4) };
@@ -220,10 +350,97 @@ internal static partial class TurnValueExperiment
             {
                 ok = true, type = "advise", lethal, rerankerChanged = false, drawFirstReordered = false,
                 model = label, elapsedMs = sw.ElapsedMilliseconds, nodes = result?.Visits.Sum() ?? 0, planReused = false,
-                line = rendered, candidates, winProb, neuralWinProb, neuralLogit = rootValue,
+                line = rendered, candidates,
+                topLines = topLines.Select(l => new
+                {
+                    id = l.Id,
+                    line = l.Line,
+                    score = l.Score,
+                    delta = l.Delta,
+                    winProb = l.WinProb,
+                    touchedMetadataOnly = l.TouchedMetadataOnly
+                }).ToArray(),
+                fidelity,
+                winProb, neuralWinProb, neuralLogit = rootValue,
                 posterior, warnings = warnings.Distinct().ToArray()
             };
         }
+    }
+
+    private sealed record TopLineDto(string Id, object[] Line, double Score, double Delta, double WinProb,
+        bool TouchedMetadataOnly);
+
+    internal static bool HasBoardOrSecretMetadataOnly(Game game)
+    {
+        if (game == null || !WildMetadataRegistry.IsEnabled) return false;
+        foreach (var ctrl in new[] { game.Player1, game.Player2 })
+        {
+            if (ctrl == null) continue;
+            if (WildMetadataRegistry.IsMetadataOnly(ctrl.Hero?.Card)) return true;
+            if (WildMetadataRegistry.IsMetadataOnly(ctrl.Hero?.HeroPower?.Card)) return true;
+            if (WildMetadataRegistry.IsMetadataOnly(ctrl.Hero?.Weapon?.Card)) return true;
+            foreach (var m in ctrl.BoardZone)
+            {
+                if (WildMetadataRegistry.IsMetadataOnly(m.Card)) return true;
+                if (m.AppliedEnchantments != null)
+                    foreach (var e in m.AppliedEnchantments)
+                        if (WildMetadataRegistry.IsMetadataOnly(e.Card)) return true;
+            }
+            foreach (var s in ctrl.SecretZone)
+                if (WildMetadataRegistry.IsMetadataOnly(s.Card)) return true;
+            if (ctrl.AppliedEnchantments != null)
+                foreach (var e in ctrl.AppliedEnchantments)
+                    if (WildMetadataRegistry.IsMetadataOnly(e.Card)) return true;
+        }
+        return false;
+    }
+
+    internal static bool HasTouchedMetadataOnly(FairBotState pathRoot, Game rawGame, IReadOnlyList<BotAction> path)
+    {
+        if (!WildMetadataRegistry.IsEnabled) return false;
+        if (HasBoardOrSecretMetadataOnly(pathRoot?.FingerprintGame ?? rawGame)) return true;
+        if (path == null || path.Count == 0) return false;
+
+        var view = pathRoot;
+        var currentGame = view?.FingerprintGame ?? rawGame;
+        foreach (var action in path)
+        {
+            if (currentGame != null)
+            {
+                if (action.Source > 0 && currentGame.IdEntityDic.TryGetValue(action.Source, out var src) &&
+                    WildMetadataRegistry.IsMetadataOnly(src.Card))
+                    return true;
+                if (action.Target > 0 && currentGame.IdEntityDic.TryGetValue(action.Target, out var tgt) &&
+                    WildMetadataRegistry.IsMetadataOnly(tgt.Card))
+                    return true;
+                if (action.Type == PlayerTaskType.CHOOSE && currentGame.Player1?.Choice != null)
+                {
+                    try
+                    {
+                        if (action.Resolve(currentGame.Player1.Options()) is ChooseTask choice)
+                            foreach (int cid in choice.Choices)
+                                if (currentGame.IdEntityDic.TryGetValue(cid, out var cEnt) &&
+                                    WildMetadataRegistry.IsMetadataOnly(cEnt.Card))
+                                    return true;
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException) { }
+                }
+            }
+            if (view != null && action.Type != PlayerTaskType.END_TURN)
+            {
+                try
+                {
+                    view = view.Apply(action);
+                    currentGame = view?.FingerprintGame;
+                    if (HasBoardOrSecretMetadataOnly(currentGame)) return true;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    view = null;
+                }
+            }
+        }
+        return false;
     }
 
     private sealed record LiveTurnPlan(FairBotState NextRoot, BotAction[] Actions, int MatchId, int Turn,
@@ -374,12 +591,44 @@ internal static partial class TurnValueExperiment
         otherLog.SeedHistory(ownLog.FromOtherSeat(), turn);
     }
 
-    private static CountAtom[] AutoAdvisorDeck(AdvisorRequest req) => req?.OwnDeckRemaining == null ? null :
-        AutoCounts(req.OwnDeckRemaining.Select(id => id?.Trim()));
+    private static ImportedDeck BuildWildFallbackDeck(AdvisorRequest req, ImportedDeck[] decks, CardClass fallbackClass)
+    {
+        var hero = LocalDecks.PlayerHeroes.Select(TryCard).FirstOrDefault(h => h != null && h.Class == fallbackClass)
+            ?? TryCard("HERO_01");
+        var resolvedCards = new List<Card>();
+        foreach (string rawId in req?.OwnDeckRemaining ?? Array.Empty<string>())
+        {
+            string cid = rawId?.Trim();
+            if (string.IsNullOrEmpty(cid) || string.Equals(cid, WildMetadataRegistry.UnknownDeckCardId, StringComparison.Ordinal))
+                continue;
+            var card = TryCard(cid) ?? WildMetadataRegistry.CreateFallbackMetadataOnly(cid, CardType.MINION);
+            resolvedCards.Add(card);
+        }
+        Card[] main = resolvedCards.Count > 0
+            ? resolvedCards.ToArray()
+            : (decks.FirstOrDefault(d => d.Hero.Class == hero.Class)?.Main
+                ?? Enumerable.Repeat(TryCard("CS2_182"), 30).ToArray());
+        return new ImportedDeck(req?.DeckName ?? "WildFallback", req?.DeckName ?? hero.Class.ToString(),
+            FormatType.FT_WILD, hero, main, new Dictionary<string, string[]>());
+    }
+
+    private static CountAtom[] AutoAdvisorDeck(AdvisorRequest req, bool wildMode = false)
+    {
+        if (req?.OwnDeckRemaining != null)
+        {
+            return AutoCounts(req.OwnDeckRemaining
+                .Select(id => id?.Trim())
+                .Where(id => !string.IsNullOrEmpty(id) &&
+                    !string.Equals(id, WildMetadataRegistry.UnknownDeckCardId, StringComparison.Ordinal)));
+        }
+        if (wildMode && req?.OwnDeckCount is > 0)
+            return [];
+        return null;
+    }
 
     private static object AutoAdvisorChoose(AdvisorRequest req, ExperimentMeta meta, ImportedDeck primary,
         ImportedDeck opponent, BrainOptions brain, Func<AutoState[], AutoEvent[][], float[]> evaluateValues,
-        string label, int lethalMs, Stopwatch sw)
+        string label, int lethalMs, Stopwatch sw, bool wildMode = false)
     {
         var options = req.ChoiceOptions ?? [];
         if (options.Length == 0) return new { ok = true, type = "choose", options = Array.Empty<object>() };
@@ -409,7 +658,7 @@ internal static partial class TurnValueExperiment
             }
             var log = trace.Log(own.PlayerId);
             var state = EncodeAutoState(game, own, facts, played, trace.Temporal(game, own, facts, played),
-                log.TurnStep, out _, AutoAdvisorDeck(snapshot));
+                log.TurnStep, out _, AutoAdvisorDeck(snapshot, wildMode));
             float? terminal = game.State == State.COMPLETE ? own.PlayState switch
             {
                 PlayState.WON => 12,
@@ -436,7 +685,7 @@ internal static partial class TurnValueExperiment
             for (int i = 0; i < options.Length; i++)
             {
                 var ids = new Dictionary<int, int>();
-                var game = BuildLiveSnapshot(req, meta, [], out _, ids);
+                var game = BuildLiveSnapshot(req, meta, [], out _, ids, wildMode: wildMode);
                 if (!TrySimulateTargetChoice(game, ids, options[i].EntityId, req.ChoiceSource, req.ChoiceEffect))
                     throw new InvalidOperationException($"Could not resolve target entity {options[i].EntityId}.");
                 AddSample(game, req, true, i, out lethal[i]);
@@ -454,7 +703,7 @@ internal static partial class TurnValueExperiment
                 var card = TryCard(opt.CardId);
                 if (card == null) { scores[i] = -12; continue; }
                 var current = BuildArchaedasCurrent(req, opt, meta, card, requirePlayable: false);
-                baseSlots[i] = AddSample(current ?? BuildLiveSnapshot(req, meta, [], out _), req, current != null, i, out lethal[i]);
+                baseSlots[i] = AddSample(current ?? BuildLiveSnapshot(req, meta, [], out _, wildMode: wildMode), req, current != null, i, out lethal[i]);
                 for (int probe = 0; probe < 6; probe++)
                 {
                     var (plain, spell, _) = BuildArchaedasProbe(req, meta, card, probe);
@@ -478,7 +727,7 @@ internal static partial class TurnValueExperiment
         else if (!isTargetChoice && options.Length > 1 && options.All(o => CthunRules.IsAbility(o.CardId)))
         {
             const int worlds = 8;
-            var baseGame = BuildLiveSnapshot(req, meta, [], out _);
+            var baseGame = BuildLiveSnapshot(req, meta, [], out _, wildMode: wildMode);
             int seed = unchecked(9173 * baseGame.Turn + req.OwnHand.Length * 37 + 17);
             var batches = new (int Start, int Count, bool Average)[options.Length];
             for (int i = 0; i < options.Length; i++)
@@ -526,7 +775,7 @@ internal static partial class TurnValueExperiment
             for (int i = 0; i < options.Length; i++)
             {
                 var snapshot = BuildPostChoiceRequest(req, options[i], darkGift);
-                var game = BuildLiveSnapshot(snapshot, meta, [], out _);
+                var game = BuildLiveSnapshot(snapshot, meta, [], out _, wildMode: wildMode);
                 int slot = Array.FindIndex(snapshot.OwnHand, c => c.EntityId == options[i].EntityId);
                 if (slot >= 0 && snapshot.OwnHand.Length > req.OwnHand.Length)
                 {
@@ -545,7 +794,7 @@ internal static partial class TurnValueExperiment
                 {
                     if (!allTied && !darkGift && playable[i]) continue;
                     var snapshot = BuildChoiceProbeRequest(req, options[i]);
-                    var game = BuildLiveSnapshot(snapshot, meta, [], out _);
+                    var game = BuildLiveSnapshot(snapshot, meta, [], out _, wildMode: wildMode);
                     int sourceId = game.Player1.HandZone.FirstOrDefault()?.Id ?? 0;
                     var plays = game.Player1.Options().Where(t => t.PlayerTaskType == PlayerTaskType.PLAY_CARD &&
                         t.Source?.Id == sourceId).Select(BotAction.From).ToArray();

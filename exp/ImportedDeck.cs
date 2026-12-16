@@ -7,6 +7,12 @@ internal sealed record ImportedDeck(string Label, string Name, FormatType Format
     IReadOnlyDictionary<string, string[]> Sideboards)
 {
     public static ImportedDeck Parse(string label, string input, ExperimentMeta meta)
+        => Parse(label, input, meta, allowWild: false);
+
+    public static ImportedDeck Parse(string label, string input, ExperimentMeta meta, bool allowWild)
+        => Parse(label, input, meta, allowWild, CardClass.INVALID);
+
+    public static ImportedDeck Parse(string label, string input, ExperimentMeta meta, bool allowWild, CardClass fallbackHeroClass)
     {
         string text = input.StartsWith('@') ? File.ReadAllText(input[1..]) : input;
         var code = DeckCodeText.TryDecode(DeckCodeText.FindCode(text, out string name))
@@ -18,59 +24,81 @@ internal sealed record ImportedDeck(string Label, string Name, FormatType Format
             || code.Sideboards.Sum(row => (long)row.qty) > 100)
             throw new ArgumentException($"{label}: invalid number of cards in the code.");
 
-        var encodedHero = Cards.FromAssetId(code.Hero);
+        var encodedHero = Cards.FromAssetId(code.Hero) ?? (allowWild ? WildMetadataRegistry.TryByDbfId(code.Hero) : null);
         var heroClass = encodedHero?.Type == CardType.HERO ? encodedHero.Class : code.Hero switch
         {
             64739 => CardClass.WARRIOR, // HERO_01f (Garrosh of Might)
             _ => CardClass.INVALID
         };
+        if (heroClass == CardClass.INVALID && allowWild)
+            heroClass = fallbackHeroClass;
         var hero = LocalDecks.PlayerHeroes.Select(Cards.FromId).FirstOrDefault(card => card.Class == heroClass);
         if (hero == null)
             throw new ArgumentException($"{label}: unsupported hero DBF ID {code.Hero}.");
 
+        Card ResolveDbf(int dbfId)
+        {
+            var card = Cards.FromAssetId(dbfId);
+            if (!allowWild) return card;
+            if (card != null && card.Implemented) return card;
+            if (WildMetadataRegistry.TryByDbfId(dbfId) is { } wildCard) return wildCard;
+            return card != null ? WildMetadataRegistry.GetOrCreateMetadataOnlyFromCard(card) : null;
+        }
+
         var byDbf = code.Cards.Select(row => row.dbId)
             .Concat(code.Sideboards.SelectMany(row => new[] { row.dbId, row.owner }))
-            .Distinct().ToDictionary(id => id, Cards.FromAssetId);
-        var unsupported = byDbf.Where(entry => entry.Value == null || !entry.Value.Implemented)
+            .Distinct().ToDictionary(id => id, ResolveDbf);
+        var unsupported = byDbf.Where(entry => entry.Value == null || (!allowWild && !entry.Value.Implemented))
             .Select(entry => entry.Value == null ? $"DBF {entry.Key}" : $"{entry.Value.Name} ({entry.Value.Id})").ToArray();
         if (unsupported.Length != 0)
             throw new ArgumentException($"{label}: cards unavailable in this SoloStone engine: {string.Join(", ", unsupported)}.");
 
+        var byId = byDbf.Values.Where(c => c != null)
+            .GroupBy(c => c.Id, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+        Card ResolveId(string id) => byId.TryGetValue(id, out var card) ? card : Cards.FromId(id);
+
         var ids = code.Cards.SelectMany(row => Enumerable.Repeat(byDbf[row.dbId].Id, row.qty)).ToList();
         foreach (string companion in ids.ToArray().SelectMany(LocalDecks.FabledBundle))
             if (!ids.Contains(companion)) ids.Add(companion);
-        var main = ids.Select(Cards.FromId).ToArray();
+        var main = ids.Select(ResolveId).ToArray();
         var sides = code.Sideboards.GroupBy(row => byDbf[row.owner].Id).Select(group => new LocalSideboard
         {
             Source = group.Key,
             Cards = group.SelectMany(row => Enumerable.Repeat(byDbf[row.dbId].Id, row.qty)).ToList()
         }).ToArray();
-        if (format == FormatType.FT_STANDARD)
+        if (!allowWild)
         {
-            var outsideStandard = main.Where(card => !LocalDecks.IsFabledCompanion(card.Id))
-                .Concat(sides.SelectMany(row => row.Cards).Select(Cards.FromId))
-                .Where(card => !meta.IsStandard(card)).Select(card => $"{card.Name} ({card.Id})").Distinct().ToArray();
-            if (outsideStandard.Length != 0)
-                throw new ArgumentException($"{label}: outside the {meta.Id} Standard card pool: {string.Join(", ", outsideStandard)}.");
+            if (format == FormatType.FT_STANDARD)
+            {
+                var outsideStandard = main.Where(card => !LocalDecks.IsFabledCompanion(card.Id))
+                    .Concat(sides.SelectMany(row => row.Cards).Select(Cards.FromId))
+                    .Where(card => !meta.IsStandard(card)).Select(card => $"{card.Name} ({card.Id})").Distinct().ToArray();
+                if (outsideStandard.Length != 0)
+                    throw new ArgumentException($"{label}: outside the {meta.Id} Standard card pool: {string.Join(", ", outsideStandard)}.");
+            }
+            var illegal = main.Where(card => !LocalDecks.IsFabledCompanion(card.Id)
+                && (!card.Collectible || !LocalDecks.IsAllowedInDeck(card, hero.Class))).Select(card => card.Id).Distinct().ToArray();
+            if (illegal.Length != 0)
+                throw new ArgumentException($"{label}: invalid cards for {hero.Class}: {string.Join(", ", illegal)}.");
+            if (!LocalCardCatalog.WithinCopyLimits(ids) || main.GroupBy(card => card.Id)
+                .Any(group => group.Count() > (group.First().Rarity == Rarity.LEGENDARY ? 1 : 2)))
+                throw new ArgumentException($"{label}: main deck exceeds card copy limits.");
         }
-        var illegal = main.Where(card => !LocalDecks.IsFabledCompanion(card.Id)
-            && (!card.Collectible || !LocalDecks.IsAllowedInDeck(card, hero.Class))).Select(card => card.Id).Distinct().ToArray();
-        if (illegal.Length != 0)
-            throw new ArgumentException($"{label}: invalid cards for {hero.Class}: {string.Join(", ", illegal)}.");
-        if (!LocalCardCatalog.WithinCopyLimits(ids) || main.GroupBy(card => card.Id)
-            .Any(group => group.Count() > (group.First().Rarity == Rarity.LEGENDARY ? 1 : 2)))
-            throw new ArgumentException($"{label}: main deck exceeds card copy limits.");
 
         var sideboards = sides.ToDictionary(row => row.Source, row => row.Cards.ToArray());
-        try
+        if (!allowWild)
         {
-            LocalDecks.ValidateRunes(main, hero.Class);
-            LocalDecks.ValidateNativeSave(ids, sides, complete: true);
-            DeckbuildingRules.Validate(ids, sideboards, format);
-        }
-        catch (InvalidOperationException error)
-        {
-            throw new ArgumentException($"{label}: {error.Message}", error);
+            try
+            {
+                LocalDecks.ValidateRunes(main, hero.Class);
+                LocalDecks.ValidateNativeSave(ids, sides, complete: true);
+                DeckbuildingRules.Validate(ids, sideboards, format);
+            }
+            catch (InvalidOperationException error)
+            {
+                throw new ArgumentException($"{label}: {error.Message}", error);
+            }
         }
         return new ImportedDeck(label, string.IsNullOrWhiteSpace(name) ? hero.Class.ToString() : name,
             format, hero, main, sideboards);

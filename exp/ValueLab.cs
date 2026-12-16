@@ -94,16 +94,28 @@ internal static partial class TurnValueExperiment
     }
 
     // pool "four": the original 防战/海盗战/兆示萨/鲜血K list. pool "all": 防战 first, then every other imported deck.
-    private static ImportedDeck[] LabReadDecks(string pool, ExperimentMeta meta, string filePath = "standard-decks.json")
+    private static ImportedDeck[] LabReadDecks(string pool, ExperimentMeta meta, string filePath = "standard-decks.json",
+        bool? allowWild = null)
     {
         if (pool != "all") return ReadDecks(filePath, meta);
-        var list = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(filePath));
+        bool wild = allowWild ?? WildMetadataRegistry.IsEnabled;
+        var list = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(filePath))
+            ?? throw new InvalidDataException($"{filePath}: expected a deck-name to deck-code dictionary.");
         const string primary = "防战";
-        var decks = new List<ImportedDeck> { ImportedDeck.Parse(primary, list[primary], meta) };
+        var decks = new List<ImportedDeck>();
+        if (list.TryGetValue(primary, out string primaryCode))
+        {
+            try { decks.Add(ImportedDeck.Parse(primary, primaryCode, meta, allowWild: wild)); }
+            catch (ArgumentException error)
+            {
+                if (!wild) throw;
+                Console.Error.WriteLine($"Skipped deck {primary}: {error.Message}");
+            }
+        }
         foreach (var (label, code) in list)
         {
             if (label == primary) continue;
-            try { decks.Add(ImportedDeck.Parse(label, code, meta)); }
+            try { decks.Add(ImportedDeck.Parse(label, code, meta, allowWild: wild)); }
             catch (ArgumentException error) { Console.Error.WriteLine($"Skipped deck {label}: {error.Message}"); }
         }
         return decks.ToArray();

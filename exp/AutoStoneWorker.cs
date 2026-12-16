@@ -2199,7 +2199,16 @@ internal static partial class TurnValueExperiment
             Workers = V7Int(options, "workers", Math.Min(4, Environment.ProcessorCount));
             if (Workers < 1) throw new ArgumentException("Expected workers >= 1.");
             Meta = ExperimentMeta.Load("black-empire");
-            Decks = V7ReadDecks(V7Path(options.GetValueOrDefault("decks", "standard-decks-top50.json")), Meta);
+            string format = options.GetValueOrDefault("format", "standard").Trim().ToLowerInvariant();
+            if (format is not ("standard" or "wild"))
+                throw new ArgumentException($"Unsupported format '{format}'. Expected standard or wild.");
+            string wildOverlay = options.GetValueOrDefault("wild_overlay", null);
+            bool wildMode = format == "wild" || !string.IsNullOrEmpty(wildOverlay);
+            if (wildMode)
+                WildMetadataRegistry.Initialize(wildOverlay);
+            string defaultDecks = wildMode ? "wild-decks-mvp.json" : "standard-decks-top50.json";
+            string decksPath = V7Path(options.GetValueOrDefault("decks", defaultDecks));
+            Decks = wildMode ? AutoReadDecks(decksPath, Meta, allowWild: true) : V7ReadDecks(decksPath, Meta);
             if (Decks.Length < 2) throw new ArgumentException("AutoStone requires at least two decks.");
             bool hasAlias = options.TryGetValue("primary_deck", out string alias);
             bool hasPlural = options.TryGetValue("primary_decks", out string plural);
@@ -2228,6 +2237,19 @@ internal static partial class TurnValueExperiment
             if (opponent.Label == primary.Label)
                 opponent = Decks[(Array.IndexOf(Decks, opponent) + 1) % Decks.Length];
             return (primary, opponent);
+        }
+
+        private static ImportedDeck[] AutoReadDecks(string path, ExperimentMeta meta, bool allowWild)
+        {
+            var list = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path))
+                ?? throw new InvalidDataException($"{path}: expected a deck-name to deck-code dictionary.");
+            var decks = new List<ImportedDeck>();
+            foreach (var (label, code) in list)
+            {
+                try { decks.Add(ImportedDeck.Parse(label, code, meta, allowWild: allowWild)); }
+                catch (ArgumentException error) { Console.Error.WriteLine($"Skipped deck {label}: {error.Message}"); }
+            }
+            return decks.ToArray();
         }
 
         private static ImportedDeck[] ReadPrimaryDecks(ImportedDeck[] decks, string selection)

@@ -10,6 +10,12 @@ PROFILE_KEYS = (
     "backend_cwd",
     "backend_command",
     "own_deck_cards",
+    "mode",
+    "hsdata_dir",
+    "wild_overlay",
+    "llm_model",
+    "embed_model",
+    "cost_guard",
 )
 
 DEFAULT_GLOBAL_CONFIG = {
@@ -24,6 +30,12 @@ DEFAULT_GLOBAL_CONFIG = {
     "backend_cwd": ".",
     "backend_command": [],
     "own_deck_cards": [],
+    "mode": "standard",
+    "hsdata_dir": "",
+    "wild_overlay": "",
+    "llm_model": "",
+    "embed_model": "",
+    "cost_guard": {},
     "logs_root": "",
     "alpha": 0.88,
     "x": 20,

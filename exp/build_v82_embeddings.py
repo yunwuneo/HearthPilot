@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = ROOT / "exp/runs/v82-assets/card_text_emb_256.json"
-DEFAULT_BASE_URL = "https://ws-qwswlyjk9g0jzzjy.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+DEFAULT_BASE_URL = os.getenv("HEARTHPILOT_EMBED_BASE_URL") or os.getenv("OPENAI_BASE_URL") or ""
 DEFAULT_MODEL = "text-embedding-v4"
 COST_TYPES = {"MINION", "SPELL", "WEAPON", "LOCATION", "HERO", "HERO_POWER"}
 DRY_RUN_SAMPLES = (
@@ -352,12 +352,12 @@ def parse_args(argv):
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--cache", type=Path, help="Defaults to emb_cache.jsonl beside --out. Use a separate cache for each model/endpoint.")
     parser.add_argument("--prompts-out", type=Path, default=DEFAULT_OUT.with_name("card_prompts.json"))
-    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="OpenAI-compatible base URL (or set HEARTHPILOT_EMBED_BASE_URL / OPENAI_BASE_URL).")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--dimensions", type=int, default=256)
     parser.add_argument("--batch-size", type=int, default=10)
     parser.add_argument("--concurrency", type=int, default=12)
-    parser.add_argument("--api-key", help="Overrides BAILIAN_API_KEY, DASHSCOPE_API_KEY, and OPENAI_API_KEY.")
+    parser.add_argument("--api-key", help="Overrides HEARTHPILOT_EMBED_API_KEY, HEARTHPILOT_LLM_API_KEY, BAILIAN_API_KEY, DASHSCOPE_API_KEY, and OPENAI_API_KEY.")
     parser.add_argument("--limit", type=int, default=0, help="Maximum uncached items to embed (0 means all).")
     parser.add_argument("--dry-run", action="store_true", help="Write prompts and print samples without accessing the API.")
     args = parser.parse_args(argv)
@@ -395,9 +395,21 @@ def main(argv=None):
         pending = [cid for cid in prompts if cid not in cached]
         print(f"{len(cached):,} cached, {len(pending):,} uncached", flush=True)
         if pending:
-            api_key = args.api_key or os.getenv("BAILIAN_API_KEY") or os.getenv("DASHSCOPE_API_KEY") or os.getenv("OPENAI_API_KEY")
+            api_key = (
+                args.api_key
+                or os.getenv("HEARTHPILOT_EMBED_API_KEY")
+                or os.getenv("HEARTHPILOT_LLM_API_KEY")
+                or os.getenv("BAILIAN_API_KEY")
+                or os.getenv("DASHSCOPE_API_KEY")
+                or os.getenv("OPENAI_API_KEY")
+            )
             if not api_key:
-                raise BuildError("Uncached items require --api-key, BAILIAN_API_KEY, DASHSCOPE_API_KEY, or OPENAI_API_KEY")
+                raise BuildError(
+                    "Uncached items require --api-key, HEARTHPILOT_EMBED_API_KEY, "
+                    "HEARTHPILOT_LLM_API_KEY, BAILIAN_API_KEY, DASHSCOPE_API_KEY, or OPENAI_API_KEY"
+                )
+            if not args.base_url:
+                raise BuildError("Uncached items require --base-url, HEARTHPILOT_EMBED_BASE_URL, or OPENAI_BASE_URL")
             embed_missing(args, prompts, pending[:args.limit] if args.limit else pending, cached, api_key)
 
         remaining = len(prompts) - len(cached)

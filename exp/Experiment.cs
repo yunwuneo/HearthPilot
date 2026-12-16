@@ -137,6 +137,10 @@ internal static class Experiment
             return TurnValueExperiment.AdvisorTest(args[1..]);
         if (args.FirstOrDefault() == "advisor-live-smoke")
             return TurnValueExperiment.AdvisorLiveSmoke(args[1..]);
+        if (args.FirstOrDefault() == "wild-advisor-smoke")
+            return TurnValueExperiment.WildAdvisorSmoke(args[1..]);
+        if (args.FirstOrDefault() == "wild-cards-verify")
+            return TurnValueExperiment.WildCardsVerify(args[1..]);
         if (args.FirstOrDefault() == "deck-dossier")
             return TurnValueExperiment.DeckDossier(args[1..]);
         if (args.FirstOrDefault() == "validate-decks")

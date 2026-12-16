@@ -229,6 +229,7 @@ internal static partial class TurnValueExperiment
         public LiveSecretDto[] EnemyQuests { get; set; } = [];
         public int EnemySecretCount { get; set; }
         public string[] OwnDeckRemaining { get; set; }
+        public int? OwnDeckCount { get; set; }
         public string[] OwnDeadMinions { get; set; } = [];
         public string[] EnemyDeadMinions { get; set; } = [];
         public int EnemyHandCount { get; set; }
@@ -244,8 +245,8 @@ internal static partial class TurnValueExperiment
     {
         if (string.IsNullOrEmpty(cardId)) return null;
         try { return Cards.FromId(cardId); }
-        catch (KeyNotFoundException) { return null; }
-        catch (ArgumentException) { return null; }
+        catch (KeyNotFoundException) { return WildMetadataRegistry.TryByCardId(cardId); }
+        catch (ArgumentException) { return WildMetadataRegistry.TryByCardId(cardId); }
     }
 
     internal static bool TrySimulateTargetChoice(Game game, Dictionary<int, int> liveIds,
@@ -318,7 +319,8 @@ internal static partial class TurnValueExperiment
     }
 
     private static Game BuildLiveSnapshot(AdvisorRequest req, ExperimentMeta meta, List<string> warnings,
-        out Dictionary<int, string> entityLabels, Dictionary<int, int> liveIds = null, bool ownTurn = true)
+        out Dictionary<int, string> entityLabels, Dictionary<int, int> liveIds = null, bool ownTurn = true,
+        bool wildMode = false, ICollection<string> metadataOnlyCards = null, List<string> severeWarnings = null)
     {
         entityLabels = new Dictionary<int, string>();
         liveIds ??= new Dictionary<int, int>();
@@ -336,7 +338,7 @@ internal static partial class TurnValueExperiment
             // Give enough dummy cards so StartGame + MainReady complete without fatigue.
             Player1Deck = Enumerable.Repeat(dummyCard, 10).ToList(),
             Player2Deck = Enumerable.Repeat(dummyCard, 10).ToList(),
-            FormatType = FormatType.FT_STANDARD, PoolFormat = GenerationFormat.Standard,
+            FormatType = wildMode ? FormatType.FT_WILD : FormatType.FT_STANDARD, PoolFormat = GenerationFormat.Standard,
             EnableCorpses = true, StartPlayer = 1, Shuffle = false,
             RandomSeed = Math.Max(1, req.Turn * 97 + req.OwnHand.Length * 13),
             SkipMulligan = false, History = true, Logging = false
@@ -378,14 +380,15 @@ internal static partial class TurnValueExperiment
         game.Step = Step.MAIN_ACTION;
         game.NextStep = Step.MAIN_ACTION;
 
-        ApplyHeroState(p1, req.OwnHero, true, warnings, entityLabels);
-        ApplyHeroState(p2, req.EnemyHero, false, warnings, entityLabels);
+        ApplyHeroState(p1, req.OwnHero, true, warnings, entityLabels, wildMode, metadataOnlyCards);
+        ApplyHeroState(p2, req.EnemyHero, false, warnings, entityLabels, wildMode, metadataOnlyCards);
         liveIds[p1.Hero.Id] = req.OwnHero.EntityId;
         liveIds[p2.Hero.Id] = req.EnemyHero.EntityId;
         liveIds[p1.Hero.HeroPower.Id] = req.OwnHero.HeroPowerEntityId;
         liveIds[p2.Hero.HeroPower.Id] = req.EnemyHero.HeroPowerEntityId;
 
-        AttachLivePlayerEnchantments(game, p1, req.OwnActiveEnchantments, liveIds, warnings, "BE_EVENT_108e");
+        AttachLivePlayerEnchantments(game, p1, req.OwnActiveEnchantments, liveIds, warnings, "BE_EVENT_108e", severeWarnings);
+        AttachLivePlayerEnchantments(game, p1, req.OwnActiveEnchantments, liveIds, warnings, "CS3_008e", severeWarnings);
 
         // Now advance to the real current turn!
         game.Turn = Math.Max(1, req.Turn);
@@ -393,16 +396,18 @@ internal static partial class TurnValueExperiment
 
         // Boards first so board auras (e.g., BE_729 spells cost +1) are active before syncing hand costs!
         var boardPairs = new List<(Minion Minion, LiveBoardEntityDto Live)>();
-        PopulateBoard(game, p1, req.OwnBoard, true, warnings, entityLabels, liveIds, boardPairs);
-        PopulateBoard(game, p2, req.EnemyBoard, false, warnings, entityLabels, liveIds, boardPairs);
+        PopulateBoard(game, p1, req.OwnBoard, true, warnings, entityLabels, liveIds, boardPairs, wildMode, metadataOnlyCards, severeWarnings);
+        PopulateBoard(game, p2, req.EnemyBoard, false, warnings, entityLabels, liveIds, boardPairs, wildMode, metadataOnlyCards, severeWarnings);
 
         // Own Hand (create at printed cost first, let live board auras apply, then adjust only permanent delta)
         var handPairs = new List<(IPlayable Ent, int LiveCost, LiveHandCardDto Live)>(req.OwnHand.Length);
         foreach (var hc in req.OwnHand)
         {
-            if (!CanAddLiveCard(p1.HandZone, warnings, "Own hand")) break;
+            if (!CanAddLiveCard(p1.HandZone, warnings, "Own hand", severeWarnings)) break;
             bool isMinionFallback = string.Equals(hc.CardType, "MINION", StringComparison.OrdinalIgnoreCase);
-            var card = SafeLookupCard(hc.CardId, fallbackMinion: isMinionFallback, warnings, "己方手牌");
+            CardType? explicitType = !string.IsNullOrEmpty(hc.CardType) && Enum.TryParse<CardType>(hc.CardType, true, out var parsedType) && parsedType != CardType.INVALID
+                ? parsedType : null;
+            var card = SafeLookupCard(hc.CardId, fallbackMinion: isMinionFallback, warnings, "己方手牌", wildMode, metadataOnlyCards, explicitType);
             card = TryComposeModularLocation(card, hc.ModularPart1, hc.ModularPart2);
             // TradeCardTask reads the card definition. Keep this override local to the live entity.
             if (hc.Tradeable is bool tradeable && tradeable != (card[GameTag.TRADEABLE] == 1))
@@ -427,7 +432,11 @@ internal static partial class TurnValueExperiment
             if (hc.ScriptData1 != 0 && hc.CardId != "MEND_046t")
                 tags[GameTag.TAG_SCRIPT_DATA_NUM_1] = hc.ScriptData1;
             if (hc.ScriptData2 != 0) tags[GameTag.TAG_SCRIPT_DATA_NUM_2] = hc.ScriptData2;
-            if (hc.PoweredUp && card.Id == "BE_EVENT_104") tags[(GameTag)31164] = 1;
+            if (hc.PoweredUp)
+            {
+                if (card.Id == "BE_EVENT_104") tags[(GameTag)31164] = 1;
+                else tags[GameTag.POWERED_UP] = 1;
+            }
             var ent = Entity.FromCard(p1, card, tags);
             RestoreLiveHandMember(p1.HandZone, ent);
             if (ent is Weapon hw && hc.Health > 0)
@@ -497,26 +506,26 @@ internal static partial class TurnValueExperiment
             handPairs.Add((ent, liveCost, hc));
         }
 
-        AttachLivePlayerEnchantments(game, p1, req.OwnActiveEnchantments, liveIds, warnings, "BE_EVENT_103e");
+        AttachLivePlayerEnchantments(game, p1, req.OwnActiveEnchantments, liveIds, warnings, "BE_EVENT_103e", severeWarnings);
 
         // Enemy Hand placeholders (masked by FairBotState anyway)
         for (int i = 0; i < req.EnemyHandCount; i++)
         {
-            if (!CanAddLiveCard(p2.HandZone, warnings, "Enemy hand")) break;
+            if (!CanAddLiveCard(p2.HandZone, warnings, "Enemy hand", severeWarnings)) break;
             var ent = Entity.FromCard(p2, dummyCard, new Dictionary<GameTag, int> { [GameTag.ZONE] = (int)Zone.HAND });
             RestoreLiveHandMember(p2.HandZone, ent);
         }
 
         // Secrets / Quests / Auras
         foreach (var sec in req.OwnSecrets)
-            AddLiveSecret(p1, sec, warnings, entityLabels, "己方奥秘/任务", "Own secrets");
+            AddLiveSecret(p1, sec, warnings, entityLabels, "己方奥秘/任务", "Own secrets", wildMode, metadataOnlyCards, severeWarnings);
         foreach (var q in req.EnemyQuests)
-            AddLiveSecret(p2, q, warnings, entityLabels, "敌方任务/光环", "Enemy quests");
+            AddLiveSecret(p2, q, warnings, entityLabels, "敌方任务/光环", "Enemy quests", wildMode, metadataOnlyCards, severeWarnings);
         // Enemy hidden secrets (only count matters; FairBotState strips secret identities anyway)
         var genericSecret = TryCard("CORE_EX1_287") ?? TryCard("EX1_287") ?? TryCard("GAME_005");
         for (int i = 0; i < req.EnemySecretCount; i++)
         {
-            if (!CanAddLiveCard(p2.SecretZone, warnings, "Enemy hidden secrets")) break;
+            if (!CanAddLiveCard(p2.SecretZone, warnings, "Enemy hidden secrets", severeWarnings)) break;
             Entity.FromCard(p2, genericSecret, new Dictionary<GameTag, int> { [GameTag.ZONE] = (int)Zone.SECRET }, p2.SecretZone);
         }
 
@@ -525,15 +534,39 @@ internal static partial class TurnValueExperiment
         {
             var cid = rawId?.Trim();
             if (string.IsNullOrEmpty(cid)) continue;
-            if (!CanAddLiveCard(p1.DeckZone, warnings, "Own deck")) break;
+            if (!CanAddLiveCard(p1.DeckZone, warnings, "Own deck", severeWarnings)) break;
             var c = TryCard(cid);
-            if (c == null || !c.Implemented) c = dummyCard;
+            if (c == null || !c.Implemented)
+            {
+                if (wildMode)
+                {
+                    c = WildMetadataRegistry.TryByCardId(cid)
+                        ?? (c != null ? WildMetadataRegistry.GetOrCreateMetadataOnlyFromCard(c) : null)
+                        ?? WildMetadataRegistry.CreateFallbackMetadataOnly(cid, CardType.MINION);
+                    metadataOnlyCards?.Add(c.Id);
+                }
+                else
+                {
+                    c = dummyCard;
+                }
+            }
             Entity.FromCard(p1, c, new Dictionary<GameTag, int> { [GameTag.ZONE] = (int)Zone.DECK }, p1.DeckZone);
+        }
+        if (wildMode && req.OwnDeckCount is > 0 && req.OwnDeckCount.Value > p1.DeckZone.Count)
+        {
+            var unknownDeckCard = WildMetadataRegistry.CreateFallbackMetadataOnly(
+                WildMetadataRegistry.UnknownDeckCardId, CardType.MINION);
+            int targetCount = req.OwnDeckCount.Value;
+            while (p1.DeckZone.Count < targetCount)
+            {
+                if (!CanAddLiveCard(p1.DeckZone, warnings, "Own deck", severeWarnings)) break;
+                Entity.FromCard(p1, unknownDeckCard, new Dictionary<GameTag, int> { [GameTag.ZONE] = (int)Zone.DECK }, p1.DeckZone);
+            }
         }
         // Enemy remaining deck placeholders
         for (int i = 0; i < req.EnemyDeckCount; i++)
         {
-            if (!CanAddLiveCard(p2.DeckZone, warnings, "Enemy deck")) break;
+            if (!CanAddLiveCard(p2.DeckZone, warnings, "Enemy deck", severeWarnings)) break;
             Entity.FromCard(p2, dummyCard, new Dictionary<GameTag, int> { [GameTag.ZONE] = (int)Zone.DECK }, p2.DeckZone);
         }
 
@@ -586,7 +619,7 @@ internal static partial class TurnValueExperiment
             if (minion.Zone == minion.Controller.BoardZone)
             {
                 RestoreLiveMinion(game, minion, live);
-                SyncLiveDormantMinion(game, minion, live, warnings);
+                SyncLiveDormantMinion(game, minion, live, warnings, severeWarnings);
             }
         foreach (var (ent, _, live) in handPairs)
             if (ent.Zone == p1.HandZone)
@@ -644,35 +677,42 @@ internal static partial class TurnValueExperiment
         entity.Power?.Trigger?.Activate(entity, TriggerActivation.HAND);
     }
 
-    private static bool CanAddLiveCard(IZone zone, List<string> warnings, string label)
+    private static void AddWarning(List<string> warnings, List<string> severeWarnings, string message, bool severe = true)
+    {
+        if (warnings == null) Console.Error.WriteLine(message);
+        else warnings.Add(message);
+        if (severe) severeWarnings?.Add(message);
+    }
+
+    private static bool CanAddLiveCard(IZone zone, List<string> warnings, string label, List<string> severeWarnings = null)
     {
         if (zone == null || zone.IsFull || zone.FreeSpace <= 0)
         {
             string warning = zone == null
                 ? $"{label} is unavailable. Snapshot entry skipped."
                 : $"{label} is full. Snapshot entry skipped.";
-            if (warnings == null) Console.Error.WriteLine(warning);
-            else warnings.Add(warning);
+            AddWarning(warnings, severeWarnings, warning, severe: true);
             return false;
         }
         return true;
     }
 
     private static void AddLiveSecret(Controller player, LiveSecretDto live, List<string> warnings,
-        Dictionary<int, string> entityLabels, string lookupLabel, string zoneLabel)
+        Dictionary<int, string> entityLabels, string lookupLabel, string zoneLabel,
+        bool wildMode = false, ICollection<string> metadataOnlyCards = null, List<string> severeWarnings = null)
     {
-        var card = SafeLookupCard(live.CardId, fallbackMinion: false, warnings, lookupLabel);
+        var card = SafeLookupCard(live.CardId, fallbackMinion: false, warnings, lookupLabel, wildMode, metadataOnlyCards, CardType.SPELL);
         if (card.Type != CardType.SPELL)
         {
-            warnings.Add($"{zoneLabel} cannot contain {card.Id}. Snapshot entry skipped.");
+            AddWarning(warnings, severeWarnings, $"{zoneLabel} cannot contain {card.Id}. Snapshot entry skipped.");
             return;
         }
         if (card.IsQuest && !QuestRules.CanInstall(player, card))
         {
-            warnings.Add($"{zoneLabel} cannot fit {card.Id} in the current quest and secret slots. Snapshot entry skipped.");
+            AddWarning(warnings, severeWarnings, $"{zoneLabel} cannot fit {card.Id} in the current quest and secret slots. Snapshot entry skipped.");
             return;
         }
-        if (card.IsSecret && !CanAddLiveCard(player.SecretZone, warnings, zoneLabel)) return;
+        if (card.IsSecret && !CanAddLiveCard(player.SecretZone, warnings, zoneLabel, severeWarnings)) return;
 
         bool isModernQuest = card.IsQuest && QuestDefinition.TryGet(card.AssetId, out _);
         var tags = new Dictionary<GameTag, int> { [GameTag.ZONE] = (int)Zone.SECRET };
@@ -686,7 +726,7 @@ internal static partial class TurnValueExperiment
         {
             if (!QuestRules.Install(ent))
             {
-                warnings.Add($"{zoneLabel} could not install {card.Id}. Snapshot entry skipped.");
+                AddWarning(warnings, severeWarnings, $"{zoneLabel} could not install {card.Id}. Snapshot entry skipped.");
                 return;
             }
             ent.QuestProgress = Math.Max(0, live.QuestProgress);
@@ -697,7 +737,7 @@ internal static partial class TurnValueExperiment
             // Auras, objectives and sigils are stored separately from the five shared slots.
             if (!card.IsQuest && !card.IsSecret && !ent.IsAura &&
                 !ObjectiveRules.IsObjective(ent) && !SigilRules.IsSigil(ent) &&
-                !CanAddLiveCard(player.SecretZone, warnings, zoneLabel)) return;
+                !CanAddLiveCard(player.SecretZone, warnings, zoneLabel, severeWarnings)) return;
             player.SecretZone.Add(ent);
         }
         entityLabels[ent.Id] = live.CardId ?? card.Id;
@@ -712,7 +752,8 @@ internal static partial class TurnValueExperiment
         if (jadeGolem > 0) player.JadeGolem = jadeGolem;
     }
 
-    private static Card SafeLookupCard(string cardId, bool fallbackMinion, List<string> warnings, string zoneLabel)
+    private static Card SafeLookupCard(string cardId, bool fallbackMinion, List<string> warnings, string zoneLabel,
+        bool wildMode = false, ICollection<string> metadataOnlyCards = null, CardType? fallbackType = null)
     {
         if (!string.IsNullOrEmpty(cardId))
         {
@@ -733,13 +774,29 @@ internal static partial class TurnValueExperiment
 
             var c = TryCard(normalized);
             if (c != null && c.Implemented) return c;
-            warnings.Add($"{zoneLabel} {cardId} 未在 37.2.2 引擎实现，已按白板属性近似");
+            if (wildMode)
+            {
+                var wildCard = WildMetadataRegistry.TryByCardId(normalized)
+                    ?? (c != null ? WildMetadataRegistry.GetOrCreateMetadataOnlyFromCard(c) : null)
+                    ?? WildMetadataRegistry.CreateFallbackMetadataOnly(normalized, fallbackType ?? (fallbackMinion ? CardType.MINION : CardType.SPELL));
+                metadataOnlyCards?.Add(wildCard.Id);
+                warnings?.Add($"{zoneLabel} {cardId} 使用 MetadataOnly 无副作用近似");
+                return wildCard;
+            }
+            warnings?.Add($"{zoneLabel} {cardId} 未在 37.2.2 引擎实现，已按白板属性近似");
+        }
+        if (wildMode)
+        {
+            var unknown = WildMetadataRegistry.CreateFallbackMetadataOnly("WILD_UNKNOWN", fallbackType ?? (fallbackMinion ? CardType.MINION : CardType.SPELL));
+            metadataOnlyCards?.Add(unknown.Id);
+            return unknown;
         }
         return fallbackMinion ? TryCard("CS2_182") : TryCard("GAME_005");
     }
 
     private static void ApplyHeroState(Controller ctrl, LiveHeroDto dto, bool isOwn,
-        List<string> warnings, Dictionary<int, string> entityLabels)
+        List<string> warnings, Dictionary<int, string> entityLabels,
+        bool wildMode = false, ICollection<string> metadataOnlyCards = null)
     {
         if (dto.MaxMana > 10) ctrl[GameTag.MAXRESOURCES] = dto.MaxMana;
         ctrl.BaseMana = Math.Clamp(dto.BaseMana, 0, Math.Max(10, dto.MaxMana));
@@ -768,14 +825,53 @@ internal static partial class TurnValueExperiment
         ctrl.Hero.AttackDamage = dto.Attack > 0 ? Math.Max(0, dto.Attack - weaponAtk) : 0;
         entityLabels[ctrl.Hero.Id] = isOwn ? "__OWN_HERO__" : "__ENEMY_HERO__";
 
+        if (wildMode && !string.IsNullOrWhiteSpace(dto.CardId) && !IsBasicHeroOrSkin(dto.CardId))
+        {
+            var heroCard = TryCard(dto.CardId.Trim());
+            if (heroCard == null || heroCard.Type != CardType.HERO || !heroCard.Implemented)
+            {
+                var metaHero = WildMetadataRegistry.TryByCardId(dto.CardId.Trim())
+                    ?? (heroCard != null && heroCard.Type == CardType.HERO
+                        ? WildMetadataRegistry.GetOrCreateMetadataOnlyFromCard(heroCard)
+                        : null)
+                    ?? WildMetadataRegistry.CreateFallbackMetadataOnly(dto.CardId.Trim(), CardType.HERO);
+                if (metaHero.Type != CardType.HERO)
+                    metaHero = WildMetadataRegistry.CreateFallbackMetadataOnly(dto.CardId.Trim(), CardType.HERO);
+                ctrl.Hero.Card = metaHero;
+                metadataOnlyCards?.Add(metaHero.Id);
+            }
+        }
+
         if (!string.IsNullOrEmpty(dto.HeroPowerId))
         {
-            var hpCard = TryCard(dto.HeroPowerId);
-            if (hpCard != null && hpCard.Type == CardType.HERO_POWER && hpCard.Implemented
-                && ctrl.Hero.HeroPower?.Card.Id != hpCard.Id)
+            string hpId = dto.HeroPowerId.Trim();
+            var hpCard = TryCard(hpId);
+            if (hpCard == null || hpCard.Type != CardType.HERO_POWER || !hpCard.Implemented)
             {
-                var hp = (HeroPower)Entity.FromCard(ctrl, hpCard, new Dictionary<GameTag, int> { [GameTag.ZONE] = (int)Zone.PLAY });
+                string canonicalBasic = ResolveBasicHeroPowerAlias(hpId);
+                if (canonicalBasic != null)
+                    hpCard = TryCard(canonicalBasic);
+            }
+            if (hpCard != null && hpCard.Type == CardType.HERO_POWER && hpCard.Implemented)
+            {
+                if (ctrl.Hero.HeroPower?.Card.Id != hpCard.Id)
+                {
+                    var hp = (HeroPower)Entity.FromCard(ctrl, hpCard, new Dictionary<GameTag, int> { [GameTag.ZONE] = (int)Zone.PLAY });
+                    ctrl.Hero.HeroPower = hp;
+                }
+            }
+            else if (wildMode)
+            {
+                var metaHp = WildMetadataRegistry.TryByCardId(hpId)
+                    ?? (hpCard != null && hpCard.Type == CardType.HERO_POWER
+                        ? WildMetadataRegistry.GetOrCreateMetadataOnlyFromCard(hpCard)
+                        : null)
+                    ?? WildMetadataRegistry.CreateFallbackMetadataOnly(hpId, CardType.HERO_POWER);
+                if (metaHp.Type != CardType.HERO_POWER)
+                    metaHp = WildMetadataRegistry.CreateFallbackMetadataOnly(hpId, CardType.HERO_POWER);
+                var hp = (HeroPower)Entity.FromCard(ctrl, metaHp, new Dictionary<GameTag, int> { [GameTag.ZONE] = (int)Zone.PLAY });
                 ctrl.Hero.HeroPower = hp;
+                metadataOnlyCards?.Add(metaHp.Id);
             }
         }
         if (ctrl.Hero.HeroPower != null)
@@ -787,8 +883,11 @@ internal static partial class TurnValueExperiment
 
         if (hasWeapon)
         {
-            var wCard = SafeLookupCard(dto.Weapon.CardId, fallbackMinion: false, warnings, isOwn ? "己方武器" : "敌方武器");
-            if (wCard.Type != CardType.WEAPON) wCard = TryCard("CORE_CS2_106") ?? TryCard("CS2_106") ?? TryCard("BE_055t"); // Safe weapon fallback
+            var wCard = SafeLookupCard(dto.Weapon.CardId, fallbackMinion: false, warnings, isOwn ? "己方武器" : "敌方武器",
+                wildMode, metadataOnlyCards, CardType.WEAPON);
+            if (wCard.Type != CardType.WEAPON)
+                wCard = wildMode ? WildMetadataRegistry.CreateFallbackMetadataOnly(dto.Weapon.CardId, CardType.WEAPON)
+                    : (TryCard("CORE_CS2_106") ?? TryCard("CS2_106") ?? TryCard("BE_055t")); // Safe weapon fallback
             var wEnt = (Weapon)Entity.FromCard(ctrl, wCard, new Dictionary<GameTag, int>
             {
                 [GameTag.ZONE] = (int)Zone.PLAY,
@@ -814,6 +913,54 @@ internal static partial class TurnValueExperiment
             ctrl.Hero.NumAttacksThisTurn = Math.Max(0, dto.AttacksThisTurn);
             entityLabels[wEnt.Id] = dto.Weapon.CardId ?? wCard.Id;
         }
+    }
+
+    private static bool IsBasicHeroOrSkin(string cardId)
+    {
+        if (string.IsNullOrWhiteSpace(cardId)) return true;
+        string id = cardId.Trim();
+        if (id.EndsWith("bp", StringComparison.OrdinalIgnoreCase) ||
+            id.EndsWith("bp2", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return AutoHeroSkin.IsMatch(id);
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex ClassicBasicHeroPowerSkinSuffix = new(
+        @"^S?\d+$",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant |
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex ModernBasicHeroPowerSkin = new(
+        @"^HERO_(0[1-9]|1[01])(?:[a-z_]*[bh]p)(?:_(?!AT_132\b)[a-z0-9]+)?$",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant |
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static string ResolveBasicHeroPowerAlias(string heroPowerId)
+    {
+        if (string.IsNullOrWhiteSpace(heroPowerId)) return null;
+        string id = heroPowerId.Trim();
+        // Classic basic hero power skins like CS2_102_H1, CS1h_001_H2, CS2_017_HS1, DS1h_292_H1, etc.
+        // Strictly match ^<basic>_H(?:S)?\d+$ so upgraded *_AT_132 hero powers are never downgraded.
+        foreach (string basic in AutoBasicPowers)
+        {
+            string prefix = basic + "_H";
+            if (id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                ClassicBasicHeroPowerSkinSuffix.IsMatch(id.AsSpan(prefix.Length)))
+            {
+                return basic;
+            }
+        }
+        // Modern hero skin basic powers like HERO_01abp, HERO_09behp, HERO_06bp_H1, HERO_01bkhp_gold,
+        // HERO_08cshp_bigglesworth, HERO_08cshp_necro, HERO_11behp_necro, etc., excluding bp2/hp2/_AT_132.
+        var modern = ModernBasicHeroPowerSkin.Match(id);
+        if (modern.Success)
+        {
+            int idx = int.Parse(modern.Groups[1].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture) - 1;
+            return idx >= 0 && idx < AutoBasicPowers.Length ? AutoBasicPowers[idx] : null;
+        }
+        return null;
     }
 
     private static void RestoreLiveHeroAttack(Game game, Controller ctrl, LiveHeroDto dto)
@@ -846,12 +993,14 @@ internal static partial class TurnValueExperiment
 
     private static void PopulateBoard(Game game, Controller ctrl, LiveBoardEntityDto[] items, bool isOwn,
         List<string> warnings, Dictionary<int, string> entityLabels, Dictionary<int, int> liveIds,
-        List<(Minion Minion, LiveBoardEntityDto Live)> boardPairs)
+        List<(Minion Minion, LiveBoardEntityDto Live)> boardPairs,
+        bool wildMode = false, ICollection<string> metadataOnlyCards = null, List<string> severeWarnings = null)
     {
         foreach (var b in items)
         {
-            if (!CanAddLiveCard(ctrl.BoardZone, warnings, isOwn ? "Own board" : "Enemy board")) break;
-            var card = SafeLookupCard(b.CardId, fallbackMinion: true, warnings, isOwn ? "己方场面" : "敌方场面");
+            if (!CanAddLiveCard(ctrl.BoardZone, warnings, isOwn ? "Own board" : "Enemy board", severeWarnings)) break;
+            var card = SafeLookupCard(b.CardId, fallbackMinion: true, warnings, isOwn ? "己方场面" : "敌方场面",
+                wildMode, metadataOnlyCards, b.IsLocation ? CardType.LOCATION : CardType.MINION);
             card = TryComposeModularLocation(card, b.ModularPart1, b.ModularPart2);
             var tags = new Dictionary<GameTag, int>
             {
@@ -900,7 +1049,7 @@ internal static partial class TurnValueExperiment
             if (b.ScriptData2 > 0) ent[GameTag.TAG_SCRIPT_DATA_NUM_2] = b.ScriptData2;
             if (ent is Minion m)
             {
-                AttachLiveEnchantments(game, ctrl, m, b, warnings);
+                AttachLiveEnchantments(game, ctrl, m, b, warnings, severeWarnings);
                 RestoreLiveMinion(game, m, b);
                 boardPairs.Add((m, b));
             }
@@ -929,7 +1078,7 @@ internal static partial class TurnValueExperiment
 
     private static void AttachLivePlayerEnchantments(Game game, Controller player,
         LiveActiveEnchantmentDto[] liveEnchantments, Dictionary<int, int> liveIds,
-        List<string> warnings, string cardId)
+        List<string> warnings, string cardId, List<string> severeWarnings = null)
     {
         foreach (var live in liveEnchantments ?? [])
         {
@@ -937,7 +1086,7 @@ internal static partial class TurnValueExperiment
             var enchantment = TryCard(live.CardId);
             if (!IsBehavioralEnchantment(enchantment))
             {
-                warnings.Add($"Could not attach {live.CardId}: card is unavailable");
+                AddWarning(warnings, severeWarnings, $"Could not attach {live.CardId}: card is unavailable");
                 continue;
             }
 
@@ -954,7 +1103,7 @@ internal static partial class TurnValueExperiment
                     var second = hand.FirstOrDefault(entity => entity.ZonePosition == live.ScriptData2 - 1);
                     if (first == null || second == null)
                     {
-                        warnings.Add($"Could not attach {cardId}: bound hand entity is missing");
+                        AddWarning(warnings, severeWarnings, $"Could not attach {cardId}: bound hand entity is missing");
                         continue;
                     }
                     scriptData1 = first.Id;
@@ -973,13 +1122,13 @@ internal static partial class TurnValueExperiment
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                warnings.Add($"Could not attach {cardId} to player: {ex.Message}");
+                AddWarning(warnings, severeWarnings, $"Could not attach {cardId} to player: {ex.Message}");
             }
         }
     }
 
     private static void AttachLiveEnchantments(Game game, Controller ctrl, Minion m, LiveBoardEntityDto b,
-        List<string> warnings)
+        List<string> warnings, List<string> severeWarnings = null)
     {
         if (b.Silenced || b.Enchantments is not { Length: > 0 }) return;
         var existing = m.AppliedEnchantments?.GroupBy(e => e.Card.Id, StringComparer.Ordinal)
@@ -1005,7 +1154,7 @@ internal static partial class TurnValueExperiment
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                warnings.Add($"Could not attach {id} to {b.CardId}: {ex.Message}");
+                AddWarning(warnings, severeWarnings, $"Could not attach {id} to {b.CardId}: {ex.Message}");
                 try
                 {
                     if (m.AppliedEnchantments != null)
@@ -1014,7 +1163,7 @@ internal static partial class TurnValueExperiment
                 }
                 catch (Exception cleanup) when (cleanup is not OutOfMemoryException)
                 {
-                    warnings.Add($"Could not remove partial {id} attachment: {cleanup.Message}");
+                    AddWarning(warnings, severeWarnings, $"Could not remove partial {id} attachment: {cleanup.Message}");
                 }
                 m.HasDeathrattle = hadDeathrattle;
             }
@@ -1063,7 +1212,8 @@ internal static partial class TurnValueExperiment
             game.SyncLiveOldGodState(m, b.UsedAbilities, b.OldGodActivationsThisTurn);
     }
 
-    private static void SyncLiveDormantMinion(Game game, Minion m, LiveBoardEntityDto b, List<string> warnings)
+    private static void SyncLiveDormantMinion(Game game, Minion m, LiveBoardEntityDto b, List<string> warnings,
+        List<string> severeWarnings = null)
     {
         if (b.Dormant <= 0 || b.Silenced || DormantRules.HasState(m)) return;
         var enchantmentIds = b.Enchantments ?? Array.Empty<string>();
@@ -1080,7 +1230,7 @@ internal static partial class TurnValueExperiment
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                warnings.Add($"Could not attach {enchantment.Id} to {b.CardId}: {ex.Message}");
+                AddWarning(warnings, severeWarnings, $"Could not attach {enchantment.Id} to {b.CardId}: {ex.Message}");
             }
         }
 
@@ -1094,7 +1244,7 @@ internal static partial class TurnValueExperiment
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            warnings.Add($"Could not restore dormant state for {b.CardId}: {ex.Message}");
+            AddWarning(warnings, severeWarnings, $"Could not restore dormant state for {b.CardId}: {ex.Message}");
         }
     }
 

@@ -687,7 +687,10 @@ class AdvisorClientTests(unittest.TestCase):
         adv = self.tracker.build_advise_request()
         self.assertEqual("蛋战", adv["deckName"])
         self.assertEqual("AAECAePJBgb1", adv["deckCode"])
-        self.assertEqual(3, len(adv["ownDeckRemaining"]))
+        self.assertEqual(3, adv["ownDeckCount"])
+        self.assertEqual([], adv["ownDeckRemaining"])
+        self.tracker.set_deck("蛋战", [], deck_code="AAECAePJBgb1", pad_unknown_deck=True)
+        self.assertEqual(3, len(self.tracker.build_advise_request()["ownDeckRemaining"]))
         mull = self.tracker.build_mulligan_request([], False)
         self.assertEqual("蛋战", mull["deckName"])
         self.assertEqual("AAECAePJBgb1", mull["deckCode"])
@@ -729,7 +732,10 @@ class AdvisorClientTests(unittest.TestCase):
             self.tracker.feed_line(power + line)
 
         advise = self.tracker.build_advise_request()
-        self.assertEqual(["JAIL_384", "CS2_182"], advise["ownDeckRemaining"])
+        self.assertEqual(["JAIL_384"], advise["ownDeckRemaining"])
+        self.assertEqual(2, advise["ownDeckCount"])
+        self.tracker.set_deck("Test deck", ["JAIL_384"], pad_unknown_deck=True)
+        self.assertEqual(["JAIL_384", "CS2_182"], self.tracker.build_advise_request()["ownDeckRemaining"])
 
     def test_mac_profile_popup_lists_all_profiles_and_dismisses(self):
         app = AdvisorOverlayApp.__new__(AdvisorOverlayApp)
