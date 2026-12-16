@@ -151,9 +151,13 @@ class DecisionClient:
             with self._process_lock:
                 if self._stopping.is_set():
                     raise RuntimeError("Decision provider is stopping")
+                child_env = os.environ.copy()
+                child_env.setdefault("PYTHONUTF8", "1")
+                child_env.setdefault("PYTHONIOENCODING", "utf-8")
                 self.proc = subprocess.Popen(
                     self.command, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=self.stderr, text=True, encoding="utf-8", bufsize=1,
+                    env=child_env,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             line = self.proc.stdout.readline()

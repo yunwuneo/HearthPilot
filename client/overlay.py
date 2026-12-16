@@ -348,7 +348,15 @@ class AdvisorOverlayApp:
         alpha = min(1.0, max(0.25, float(self.cfg["alpha"])))
         self.root.attributes("-alpha", alpha)
         self.root.configure(bg="#141722")
-        self.root.geometry(f"400x440+{int(self.cfg.get('x', 20))}+{int(self.cfg.get('y', 60))}")
+        scale = 1.0
+        if sys.platform == "win32":
+            try:
+                scale = max(1.0, float(self.root.tk.call("tk", "scaling")) / (96.0 / 72.0))
+            except (tk.TclError, ValueError, TypeError):
+                scale = 1.0
+        win_w = max(440, int(round(440 * scale)))
+        win_h = max(460, int(round(460 * scale)))
+        self.root.geometry(f"{win_w}x{win_h}+{int(self.cfg.get('x', 20))}+{int(self.cfg.get('y', 60))}")
 
         # Outer border frame
         outer = tk.Frame(self.root, bg="#2c3550", padx=1, pady=1)
@@ -445,6 +453,21 @@ class AdvisorOverlayApp:
                                    anchor="w", justify="left", padx=8, pady=4, wraplength=330,
                                    font=(UI_FONT, 9, "bold"))
 
+        # Footer packed before expanding text box so high-DPI layouts never clip it off-screen
+        footer = tk.Frame(body, bg="#141722")
+        footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+        alpha_scale = tk.Scale(footer, orient=tk.HORIZONTAL, from_=0.25, to=1.0, resolution=0.01,
+                               length=65, sliderlength=12, showvalue=False, bd=0,
+                               highlightthickness=0, bg="#141722", troughcolor="#2c3550")
+        alpha_scale.set(alpha)
+        alpha_scale.configure(command=self._set_alpha)
+        alpha_scale.pack(side=tk.RIGHT)
+        tk.Label(footer, text="透明度", fg="#9aa4bf", bg="#141722",
+                 font=(UI_FONT, 8)).pack(side=tk.RIGHT, padx=3)
+        self.footer_var = tk.StringVar(value="正在启动 AI 引擎…")
+        tk.Label(footer, textvariable=self.footer_var, fg="#9fb3c8", bg="#141722",
+                 anchor="w", font=(UI_FONT, 8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
         # Main advice text box
         self.text = tk.Text(body, bg="#181d2b", fg="#f0f4ff", insertbackground="white",
                             bd=0, padx=8, pady=8, wrap=tk.WORD, state=tk.DISABLED,
@@ -459,20 +482,6 @@ class AdvisorOverlayApp:
         self.text.tag_configure("reason", foreground="#cbd5e1", font=(UI_FONT, 9))
         self.text.tag_configure("cost", foreground="#9aa4bf", font=(UI_FONT, 8))
         self.text.tag_configure("warn", foreground="#ffb703", font=(UI_FONT, 8))
-
-        footer = tk.Frame(body, bg="#141722")
-        footer.pack(fill=tk.X, pady=(6, 0))
-        alpha_scale = tk.Scale(footer, orient=tk.HORIZONTAL, from_=0.25, to=1.0, resolution=0.01,
-                               length=65, sliderlength=12, showvalue=False, bd=0,
-                               highlightthickness=0, bg="#141722", troughcolor="#2c3550")
-        alpha_scale.set(alpha)
-        alpha_scale.configure(command=self._set_alpha)
-        alpha_scale.pack(side=tk.RIGHT)
-        tk.Label(footer, text="透明度", fg="#9aa4bf", bg="#141722",
-                 font=(UI_FONT, 8)).pack(side=tk.RIGHT, padx=3)
-        self.footer_var = tk.StringVar(value="正在启动 AI 引擎…")
-        tk.Label(footer, textvariable=self.footer_var, fg="#9fb3c8", bg="#141722",
-                 anchor="w", font=(UI_FONT, 8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         self.root.after(80, self._poll_ui_queue)
         if sys.platform == "darwin":
@@ -1171,7 +1180,14 @@ class AdvisorOverlayApp:
     def _render_response(self, resp):
         if not resp.get("ok"):
             self.dot.configure(fg="#e74c3c")
-            self.footer_var.set("评估失败")
+            err = str(resp.get("error") or "").strip()
+            if err:
+                err = " ".join(err.split())
+                if len(err) > 60:
+                    err = err[:57] + "…"
+                self.footer_var.set(f"评估失败：{err}")
+            else:
+                self.footer_var.set("评估失败")
             return
 
         is_phase1 = resp.get("phase") == "local_fast" and resp.get("final") is False
